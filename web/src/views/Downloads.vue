@@ -64,9 +64,7 @@
                 <!-- 下载/上传中：进度条 + 速度 -->
                 <template v-if="item.status === 'running'">
                   <div class="flex items-center justify-between gap-3 mb-1.5">
-                    <span class="text-xs font-medium text-warn whitespace-nowrap">
-                      {{ item.stage === 'uploading' ? '上传中' : '下载中' }}<template v-if="pct(item) !== null"> {{ pct(item) }}%</template>
-                    </span>
+                    <span class="text-xs font-medium text-warn whitespace-nowrap">{{ stageLabel(item) }}</span>
                     <span class="text-[11px] text-faint font-mono whitespace-nowrap">{{ fmtSpeed(item.speed_bps) || '— /s' }}</span>
                   </div>
                   <div class="h-1.5 rounded-full bg-bg-input overflow-hidden w-44">
@@ -178,6 +176,12 @@ const statusClass = (s) => {
 const pct = (item) => {
   if (!item.total_bytes) return null
   return Math.min(Math.round((item.downloaded_bytes / item.total_bytes) * 100), 100)
+}
+
+const stageLabel = (item) => {
+  const label = item.stage === 'uploading' ? '上传中' : '下载中'
+  const p = pct(item)
+  return p === null ? label : `${label} ${p}%`
 }
 
 function toggleFilter(status) {
