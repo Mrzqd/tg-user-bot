@@ -84,6 +84,10 @@ async def get_all_rules(session: AsyncSession) -> Sequence[KeywordRule]:
     return result.scalars().all()
 
 
+async def get_rule(session: AsyncSession, rule_id: int) -> KeywordRule | None:
+    return await session.get(KeywordRule, rule_id)
+
+
 async def add_rule(
     session: AsyncSession, keyword: str, reply_text: str,
     chat_id: int = 0, topic_id: int = 0, is_regex: bool = False,
@@ -230,6 +234,14 @@ async def get_message_logs(
         stmt = stmt.where(MessageLog.chat_id == chat_id)
     result = await session.execute(stmt)
     return result.scalars().all()
+
+
+async def delete_message_logs_before(session: AsyncSession, cutoff: datetime) -> int:
+    result = await session.execute(
+        delete(MessageLog).where(MessageLog.created_at < cutoff)
+    )
+    await session.commit()
+    return result.rowcount or 0
 
 
 # ──────────────────────── MediaDownload ────────────────────────

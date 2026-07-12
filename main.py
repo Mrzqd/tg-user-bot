@@ -24,6 +24,14 @@ async def main() -> None:
     setup_logging()
     logger.info("Initializing Telegram Userbot...")
 
+    if settings.api_secret_key == "change-me":
+        logger.warning(
+            "=" * 68 + "\n"
+            "  API_SECRET_KEY 仍为默认值 'change-me'，任何人都可以访问 API！\n"
+            "  请立即在 .env 中设置 API_SECRET_KEY（同时建议设置 WEB_PASSWORD）\n"
+            + "=" * 68
+        )
+
     await init_db()
     logger.info("Database initialized")
 

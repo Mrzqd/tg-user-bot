@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from fastapi import Depends, FastAPI
+from fastapi import Depends, FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
@@ -69,10 +69,18 @@ def create_app() -> FastAPI:
     if DIST_DIR.exists():
         app.mount("/assets", StaticFiles(directory=DIST_DIR / "assets"), name="assets")
 
+        dist_root = DIST_DIR.resolve()
+
         @app.get("/{full_path:path}", include_in_schema=False)
         async def serve_spa(full_path: str):
-            file = DIST_DIR / full_path
-            if file.is_file():
+            if full_path == "api" or full_path.startswith("api/"):
+                raise HTTPException(status_code=404, detail="Not Found")
+            try:
+                file = (DIST_DIR / full_path).resolve()
+            except (OSError, ValueError):
+                file = None
+            # 拒绝解析到 dist 目录之外的路径，防止 ../ 穿越读取任意文件
+            if file and file.is_relative_to(dist_root) and file.is_file():
                 return FileResponse(file)
             return FileResponse(DIST_DIR / "index.html")
 

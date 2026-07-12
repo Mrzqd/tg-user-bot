@@ -110,9 +110,11 @@ class DownloadSettings:
 
 
 class FinalizeResult(str):
-    def __new__(cls, value: str, existed: bool = False):
+    def __new__(cls, value: str, existed: bool = False, verified: bool = True):
         obj = str.__new__(cls, value)
         obj.existed = existed
+        # verified=False 表示远端同名文件存在但大小无法确认，不可据此删除本地副本
+        obj.verified = verified
         return obj
 
 
@@ -398,6 +400,20 @@ def _telegram_target_file_path(download_dir: Path, message) -> Path:
     return download_dir / _message_media_filename(message)
 
 
+def _is_auto_named(filename: str, message) -> bool:
+    """telegram_{chat}_{msg} 自动命名跨消息唯一，同名即本消息旧数据（可覆盖续传）。"""
+    return filename.startswith(f"telegram_{getattr(message, 'chat_id', '')}_{getattr(message, 'id', '')}")
+
+
+def _telegram_dedup_target(download_dir: Path, message, expected_size: int | None) -> Path:
+    filename = _message_media_filename(message)
+    target = download_dir / filename
+    if _is_auto_named(filename, message):
+        return target
+    # 原始文件名可能跨消息冲突：同名不同大小时换编号名，避免覆盖别的文件
+    return _dedup_local_target(target, expected_size)
+
+
 def _target_file_path(download_dir: Path, url: str, headers) -> Path:
     content_type = _content_type(headers)
     filename = _filename_from_content_disposition(headers.get("Content-Disposition") or "")
@@ -426,6 +442,32 @@ def _existing_file_matches(path: Path, expected_size: int | None = None) -> bool
         return False
 
 
+def _numbered_name(filename: str, index: int) -> str:
+    p = Path(filename)
+    return f"{p.stem}-{index}{p.suffix}"
+
+
+def _dedup_local_target(path: Path, expected_size: int | None) -> Path:
+    """同名但大小不同的本地文件不覆盖，改用 stem-N 后缀；大小相同视为同一文件复用。"""
+    if expected_size is None or expected_size <= 0 or not path.exists():
+        return path
+    try:
+        if path.stat().st_size == expected_size:
+            return path
+    except OSError:
+        return path
+    for i in range(1, 1000):
+        candidate = path.with_name(_numbered_name(path.name, i))
+        if not candidate.exists():
+            return candidate
+        try:
+            if candidate.stat().st_size == expected_size:
+                return candidate
+        except OSError:
+            continue
+    return path.with_name(_numbered_name(path.name, int(time.time())))
+
+
 def _url_request(url: str, method: str = "GET") -> Request:
     return Request(
         url,
@@ -437,32 +479,14 @@ def _url_request(url: str, method: str = "GET") -> Request:
     )
 
 
-def probe_media_url(url: str) -> tuple[bool, str]:
-    try:
-        with urlopen(_url_request(url, "HEAD"), timeout=20) as response:
-            final_url = response.geturl()
-            content_type = _content_type(response.headers)
-            content_disposition = response.headers.get("Content-Disposition") or ""
-            return _is_media_resource(content_type, final_url, content_disposition), final_url
-    except HTTPError as e:
-        if e.code not in {405, 403, 404, 501}:
-            raise
-    except URLError:
-        raise
-    except Exception:
-        raise
-
-    return True, url
-
-
 def download_media_url(url: str, download_dir: Path, progress=None) -> str | None:
-    should_try_get, final_url = probe_media_url(url)
-    if not should_try_get:
-        return None
+    from config import settings
 
+    max_bytes = settings.download_max_size_mb * 1024 * 1024 if settings.download_max_size_mb > 0 else 0
     target_path = None
     try:
-        with urlopen(_url_request(final_url), timeout=30) as response:
+        # 直接 GET（urlopen 自动跟随重定向），从响应头判断媒体性，非媒体不读 body 即返回
+        with urlopen(_url_request(url), timeout=30) as response:
             response_url = response.geturl()
             content_type = _content_type(response.headers)
             content_disposition = response.headers.get("Content-Disposition") or ""
@@ -472,6 +496,12 @@ def download_media_url(url: str, download_dir: Path, progress=None) -> str | Non
             target_path = _target_file_path(download_dir, response_url, response.headers)
             content_length = response.headers.get("Content-Length")
             expected_size = int(content_length) if content_length and content_length.isdigit() else None
+            if max_bytes and expected_size and expected_size > max_bytes:
+                target_path = None
+                raise ValueError(
+                    f"资源大小 {expected_size // (1024 * 1024)}MB 超出限制 {settings.download_max_size_mb}MB"
+                )
+            target_path = _dedup_local_target(target_path, expected_size)
             if _existing_file_matches(target_path, expected_size):
                 logger.info("[Download] Local URL media exists, skip download: {}", target_path)
                 return str(target_path)
@@ -485,6 +515,8 @@ def download_media_url(url: str, download_dir: Path, progress=None) -> str | Non
                         break
                     f.write(chunk)
                     downloaded += len(chunk)
+                    if max_bytes and downloaded > max_bytes:
+                        raise ValueError(f"下载超出大小限制 {settings.download_max_size_mb}MB，已中断")
                     if progress:
                         progress.thread_callback(downloaded)
     except Exception:
@@ -531,8 +563,8 @@ async def download_telegram_media_message(message, progress=None) -> str | None:
         return None
 
     download_dir = await get_download_dir()
-    target = _telegram_target_file_path(download_dir, message)
     expected_size = _message_media_size(message)
+    target = _telegram_dedup_target(download_dir, message, expected_size)
     if _existing_file_matches(target, expected_size):
         logger.info("[Download] Local Telegram media exists, skip download: {}", target)
         return str(target)
@@ -649,19 +681,24 @@ def _ensure_webdav_collections(opener, download_settings: DownloadSettings) -> N
             logger.debug("[WebDAV] MKCOL skipped/failed for {}: {}", current, e)
 
 
-def _webdav_file_exists(opener, target_url: str, download_settings: DownloadSettings) -> bool:
+def _webdav_remote_size(opener, target_url: str, download_settings: DownloadSettings) -> int | None:
+    """返回远端文件大小：None=不存在；-1=存在但大小未知；>=0=存在且已知大小。"""
     req = Request(target_url, method="HEAD")
     _add_webdav_auth(req, download_settings)
     try:
-        opener.open(req, timeout=60)
-        return True
+        resp = opener.open(req, timeout=60)
     except HTTPError as e:
         if e.code == 404:
-            return False
+            return None
         if e.code in {405, 501}:
             logger.debug("[WebDAV] HEAD unsupported for {}, continue upload: {}", target_url, e)
-            return False
+            return None
         raise
+    headers = getattr(resp, "headers", None)
+    length = headers.get("Content-Length") if headers else None
+    if length is not None and str(length).isdigit():
+        return int(length)
+    return -1
 
 
 def _put_webdav_file(
@@ -728,17 +765,29 @@ def _upload_webdav_file(local_file: Path, download_settings: DownloadSettings, p
     if urlparse(download_settings.webdav_url).scheme not in {"http", "https"}:
         raise ValueError("WebDAV URL 必须以 http:// 或 https:// 开头")
 
-    target_url = _join_webdav_url(
-        download_settings.webdav_url,
-        download_settings.webdav_remote_path,
-        local_file.name,
-    )
     opener = _make_webdav_opener(download_settings)
-
     _ensure_webdav_collections(opener, download_settings)
-    if _webdav_file_exists(opener, target_url, download_settings):
-        logger.info("[WebDAV] Remote file exists, skip upload: {}", target_url)
-        return FinalizeResult(target_url, existed=True)
+
+    # 同名冲突处理：远端同大小 → 视为同一文件跳过；不同大小 → 换编号名，绝不覆盖
+    local_size = local_file.stat().st_size
+    target_url = None
+    for i in range(1000):
+        candidate = local_file.name if i == 0 else _numbered_name(local_file.name, i)
+        url = _join_webdav_url(
+            download_settings.webdav_url,
+            download_settings.webdav_remote_path,
+            candidate,
+        )
+        remote_size = _webdav_remote_size(opener, url, download_settings)
+        if remote_size is None:
+            target_url = url
+            break
+        if remote_size == local_size or remote_size == -1:
+            logger.info("[WebDAV] Remote file exists, skip upload: {}", url)
+            return FinalizeResult(url, existed=True, verified=remote_size == local_size)
+        logger.info("[WebDAV] Remote name conflict (size {} != {}), trying next: {}", remote_size, local_size, url)
+    if target_url is None:
+        raise RuntimeError(f"WebDAV 同名文件过多，无法为 {local_file.name} 分配远端文件名")
 
     last_error = None
     for attempt in range(1, 3):
@@ -770,18 +819,57 @@ def _s3_object_url(download_settings: DownloadSettings, key: str) -> str:
     return f"https://{download_settings.s3_bucket}.s3.{region}.amazonaws.com/{quote(key, safe='/')}"
 
 
-def _s3_object_exists(client, bucket: str, key: str) -> bool:
+def _s3_object_size(client, bucket: str, key: str) -> int | None:
+    """返回 S3 对象大小：None=不存在；-1=存在但大小未知；>=0=存在且已知大小。"""
     try:
-        client.head_object(Bucket=bucket, Key=key)
-        return True
+        head = client.head_object(Bucket=bucket, Key=key)
     except Exception as e:
         response = getattr(e, "response", None) or {}
         error = response.get("Error") if isinstance(response, dict) else {}
         code = str(error.get("Code", ""))
         status = response.get("ResponseMetadata", {}).get("HTTPStatusCode") if isinstance(response, dict) else None
         if code in {"404", "NoSuchKey", "NotFound"} or status == 404:
-            return False
+            return None
         raise
+    length = head.get("ContentLength") if isinstance(head, dict) else None
+    if isinstance(length, int):
+        return length
+    return -1
+
+
+# 复用 boto3 client：避免每次上传重建连接池与 TLS 会话。
+# key 中包含 boto3 模块身份，配置或依赖被替换（如测试注入 fake boto3）时自动失效。
+_s3_client_cache: tuple[tuple, object] | None = None
+_s3_client_lock = threading.Lock()
+
+
+def _get_s3_client(download_settings: DownloadSettings, addressing_style: str):
+    global _s3_client_cache
+    import boto3
+    from botocore.client import Config
+
+    cache_key = (
+        id(boto3),
+        download_settings.s3_endpoint_url,
+        download_settings.s3_region,
+        download_settings.s3_access_key_id,
+        download_settings.s3_secret_access_key,
+        addressing_style,
+    )
+    with _s3_client_lock:
+        if _s3_client_cache and _s3_client_cache[0] == cache_key:
+            return _s3_client_cache[1]
+    client = boto3.client(
+        "s3",
+        endpoint_url=download_settings.s3_endpoint_url or None,
+        region_name=download_settings.s3_region or None,
+        aws_access_key_id=download_settings.s3_access_key_id,
+        aws_secret_access_key=download_settings.s3_secret_access_key,
+        config=Config(s3={"addressing_style": addressing_style}),
+    )
+    with _s3_client_lock:
+        _s3_client_cache = (cache_key, client)
+    return client
 
 
 def _upload_s3_file(local_file: Path, download_settings: DownloadSettings, progress_callback=None) -> str:
@@ -793,9 +881,9 @@ def _upload_s3_file(local_file: Path, download_settings: DownloadSettings, progr
         raise ValueError("S3 Secret Key 不能为空")
 
     try:
-        import boto3
+        import boto3  # noqa: F401
         from boto3.s3.transfer import S3Transfer, TransferConfig
-        from botocore.client import Config
+        from botocore.client import Config  # noqa: F401
     except ImportError as e:
         raise RuntimeError("缺少 boto3 依赖，请重新安装 requirements.txt 或重建镜像") from e
 
@@ -804,20 +892,26 @@ def _upload_s3_file(local_file: Path, download_settings: DownloadSettings, progr
         addressing_style = "auto"
     chunk_size = max(5, min(int(download_settings.s3_multipart_chunk_mb or 16), 512)) * 1024 * 1024
     concurrency = max(1, min(int(download_settings.s3_max_concurrency or 8), 64))
-    key = _join_s3_key(download_settings.s3_prefix, local_file.name)
 
-    client = boto3.client(
-        "s3",
-        endpoint_url=download_settings.s3_endpoint_url or None,
-        region_name=download_settings.s3_region or None,
-        aws_access_key_id=download_settings.s3_access_key_id,
-        aws_secret_access_key=download_settings.s3_secret_access_key,
-        config=Config(s3={"addressing_style": addressing_style}),
-    )
-    if _s3_object_exists(client, download_settings.s3_bucket, key):
-        target_url = _s3_object_url(download_settings, key)
-        logger.info("[S3] Remote file exists, skip upload: bucket={} key={}", download_settings.s3_bucket, key)
-        return FinalizeResult(target_url, existed=True)
+    client = _get_s3_client(download_settings, addressing_style)
+
+    # 同名冲突处理：远端同大小 → 视为同一文件跳过；不同大小 → 换编号名，绝不覆盖
+    local_size = local_file.stat().st_size
+    key = None
+    for i in range(1000):
+        candidate = local_file.name if i == 0 else _numbered_name(local_file.name, i)
+        cand_key = _join_s3_key(download_settings.s3_prefix, candidate)
+        remote_size = _s3_object_size(client, download_settings.s3_bucket, cand_key)
+        if remote_size is None:
+            key = cand_key
+            break
+        if remote_size == local_size or remote_size == -1:
+            target_url = _s3_object_url(download_settings, cand_key)
+            logger.info("[S3] Remote file exists, skip upload: bucket={} key={}", download_settings.s3_bucket, cand_key)
+            return FinalizeResult(target_url, existed=True, verified=remote_size == local_size)
+        logger.info("[S3] Remote name conflict (size {} != {}), trying next: {}", remote_size, local_size, cand_key)
+    if key is None:
+        raise RuntimeError(f"S3 同名对象过多，无法为 {local_file.name} 分配 Key")
 
     transfer = S3Transfer(
         client,
@@ -872,8 +966,11 @@ async def finalize_download(local_file: str | Path, progress=None) -> str:
         target_url = await asyncio.to_thread(_upload_s3_file, file_path, download_settings, progress_callback)
     else:
         return FinalizeResult(str(file_path))
-    if not download_settings.keep_local and not getattr(target_url, "existed", False):
-        file_path.unlink(missing_ok=True)
+    if not download_settings.keep_local:
+        # existed 且大小已验证一致 → 远端确有同内容文件，本地可删；
+        # 大小未知(verified=False)时保守保留，避免误删唯一副本
+        if not getattr(target_url, "existed", False) or getattr(target_url, "verified", True):
+            file_path.unlink(missing_ok=True)
     return target_url
 
 
@@ -1064,6 +1161,26 @@ def _source_chat_ref(value: str):
         return int(value)
     except ValueError:
         return value
+
+
+# Web 重试并发控制：持有 task 强引用防 GC，全局最多同时跑 N 个重试
+_MAX_CONCURRENT_RETRIES = 3
+_retry_tasks: set[asyncio.Task] = set()
+_retry_gate: asyncio.Semaphore | None = None
+
+
+def spawn_media_download_retry(download_id: int) -> None:
+    global _retry_gate
+    if _retry_gate is None:
+        _retry_gate = asyncio.Semaphore(_MAX_CONCURRENT_RETRIES)
+
+    async def run() -> None:
+        async with _retry_gate:
+            await retry_media_download(download_id)
+
+    task = asyncio.get_running_loop().create_task(run())
+    _retry_tasks.add(task)
+    task.add_done_callback(_retry_tasks.discard)
 
 
 async def retry_media_download(download_id: int) -> None:

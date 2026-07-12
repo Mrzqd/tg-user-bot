@@ -1,6 +1,14 @@
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, HTTPException
+from telethon.errors import (
+    FloodWaitError,
+    PasswordHashInvalidError,
+    PhoneCodeExpiredError,
+    PhoneCodeInvalidError,
+    PhoneNumberBannedError,
+    PhoneNumberInvalidError,
+)
 
 from api.deps import verify_api_key
 from api.models import (
@@ -41,13 +49,29 @@ async def telegram_auth_status():
 
 @router.post("/send-code")
 async def send_code(body: TelegramSendCodeIn):
-    await userbot.send_login_code(body.phone.strip())
+    try:
+        await userbot.send_login_code(body.phone.strip())
+    except FloodWaitError as e:
+        raise HTTPException(429, f"发送验证码过于频繁，请等待 {e.seconds} 秒后重试")
+    except PhoneNumberBannedError:
+        raise HTTPException(400, "该手机号已被 Telegram 封禁")
+    except PhoneNumberInvalidError:
+        raise HTTPException(400, "手机号格式无效")
     return {"detail": "sent"}
 
 
 @router.post("/sign-in", response_model=TelegramSignInOut)
 async def sign_in(body: TelegramSignInIn):
-    status = await userbot.sign_in_with_code(body.code.strip())
+    try:
+        status = await userbot.sign_in_with_code(body.code.strip())
+    except FloodWaitError as e:
+        raise HTTPException(429, f"操作过于频繁，请等待 {e.seconds} 秒后重试")
+    except PhoneCodeInvalidError:
+        raise HTTPException(400, "验证码错误")
+    except PhoneCodeExpiredError:
+        raise HTTPException(400, "验证码已过期，请重新发送")
+    except RuntimeError as e:
+        raise HTTPException(400, str(e))
     if status == "authorized":
         await start_runtime()
     return TelegramSignInOut(status=status)
@@ -55,6 +79,11 @@ async def sign_in(body: TelegramSignInIn):
 
 @router.post("/password", response_model=TelegramSignInOut)
 async def sign_in_password(body: TelegramPasswordIn):
-    await userbot.sign_in_with_password(body.password)
+    try:
+        await userbot.sign_in_with_password(body.password)
+    except FloodWaitError as e:
+        raise HTTPException(429, f"操作过于频繁，请等待 {e.seconds} 秒后重试")
+    except PasswordHashInvalidError:
+        raise HTTPException(400, "两步验证密码错误")
     await start_runtime()
     return TelegramSignInOut(status="authorized")

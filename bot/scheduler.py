@@ -12,6 +12,7 @@ from apscheduler.triggers.date import DateTrigger
 from loguru import logger
 
 from bot.client import userbot
+from config import settings
 from database.engine import async_session
 from database import crud
 
@@ -22,6 +23,17 @@ scheduler = AsyncIOScheduler(timezone="Asia/Shanghai")
 
 def _job_id(schedule_id: int) -> str:
     return f"sched_{schedule_id}"
+
+
+def build_cron_trigger(cron_expr: str) -> CronTrigger:
+    """Build a CronTrigger from a 5-field cron expression; raises ValueError on invalid input."""
+    parts = cron_expr.strip().split()
+    if len(parts) == 5:
+        return CronTrigger(
+            minute=parts[0], hour=parts[1], day=parts[2],
+            month=parts[3], day_of_week=parts[4],
+        )
+    return CronTrigger.from_crontab(cron_expr)
 
 
 async def _send_scheduled_message(schedule_id: int, chat_id: int, text: str, delete_after: int = 0, topic_id: int = 0) -> None:
@@ -39,14 +51,7 @@ def add_job(sched: crud.ScheduledMessage) -> None:
     job_id = _job_id(sched.id)
 
     if sched.cron_expr:
-        parts = sched.cron_expr.strip().split()
-        if len(parts) == 5:
-            trigger = CronTrigger(
-                minute=parts[0], hour=parts[1], day=parts[2],
-                month=parts[3], day_of_week=parts[4],
-            )
-        else:
-            trigger = CronTrigger.from_crontab(sched.cron_expr)
+        trigger = build_cron_trigger(sched.cron_expr)
     elif sched.run_at:
         if sched.run_at.tzinfo is None:
             run_at = sched.run_at.replace(tzinfo=TZ_CST)
@@ -89,8 +94,30 @@ async def load_all_jobs() -> None:
     logger.info("[Scheduler] Loaded {} active jobs", len(schedules))
 
 
+async def _cleanup_message_logs() -> None:
+    days = settings.message_log_retention_days
+    if days <= 0:
+        return
+    cutoff = datetime.now(TZ_CST) - timedelta(days=days)
+    try:
+        async with async_session() as session:
+            deleted = await crud.delete_message_logs_before(session, cutoff.replace(tzinfo=None))
+        if deleted:
+            logger.info("[Cleanup] Deleted {} message log(s) older than {} days", deleted, days)
+    except Exception as e:
+        logger.error("[Cleanup] Failed to prune message logs: {}", e)
+
+
 def start() -> None:
     if not scheduler.running:
+        if settings.message_log_retention_days > 0:
+            scheduler.add_job(
+                _cleanup_message_logs,
+                trigger=CronTrigger(hour=4, minute=30),
+                id="cleanup_message_logs",
+                replace_existing=True,
+                misfire_grace_time=3600,
+            )
         scheduler.start()
         logger.info("[Scheduler] Started")
 

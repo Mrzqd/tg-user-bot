@@ -1,13 +1,12 @@
 from __future__ import annotations
 
-import asyncio
 from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 
 from api.deps import verify_api_key
 from api.models import MediaDownloadOut, MediaDownloadStatsOut
-from bot.downloads import queue_media_download_retry, retry_media_download
+from bot.downloads import queue_media_download_retry, spawn_media_download_retry
 from database import crud
 from database.engine import async_session
 
@@ -45,5 +44,5 @@ async def retry_download(download_id: int):
     if not item:
         raise HTTPException(status_code=404, detail="下载记录不存在")
 
-    asyncio.create_task(retry_media_download(download_id))
+    spawn_media_download_retry(download_id)
     return MediaDownloadOut.model_validate(item)

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import regex
 from fastapi import APIRouter, Depends, HTTPException
 
 from api.deps import verify_api_key
@@ -8,6 +9,13 @@ from database.engine import async_session
 from database import crud
 
 router = APIRouter(prefix="/rules", tags=["Keyword Rules"], dependencies=[Depends(verify_api_key)])
+
+
+def _validate_regex(keyword: str) -> None:
+    try:
+        regex.compile(keyword)
+    except regex.error as e:
+        raise HTTPException(400, f"无效的正则表达式: {e}")
 
 
 @router.get("", response_model=list[RuleOut])
@@ -19,6 +27,8 @@ async def list_rules():
 
 @router.post("", response_model=RuleOut, status_code=201)
 async def add_rule(body: RuleIn):
+    if body.is_regex:
+        _validate_regex(body.keyword)
     async with async_session() as session:
         rule = await crud.add_rule(
             session, keyword=body.keyword, reply_text=body.reply_text,
@@ -37,6 +47,14 @@ async def update_rule(rule_id: int, body: RuleUpdate):
     if not updates:
         raise HTTPException(400, "No fields to update")
     async with async_session() as session:
+        current = await crud.get_rule(session, rule_id)
+        if not current:
+            raise HTTPException(404, "Rule not found")
+        # 校验更新后的最终状态：is_regex 和 keyword 都可能单独改
+        final_is_regex = updates.get("is_regex", current.is_regex)
+        final_keyword = updates.get("keyword", current.keyword)
+        if final_is_regex:
+            _validate_regex(final_keyword)
         rule = await crud.update_rule(session, rule_id, **updates)
     if not rule:
         raise HTTPException(404, "Rule not found")

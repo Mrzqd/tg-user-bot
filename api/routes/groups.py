@@ -4,6 +4,7 @@ from fastapi import APIRouter, Depends, HTTPException
 
 from api.deps import verify_api_key
 from api.models import GroupIn, GroupOut, ToggleIn
+from bot import group_cache
 from database.engine import async_session
 from database import crud
 
@@ -24,6 +25,7 @@ async def add_group(body: GroupIn):
             group = await crud.add_group(session, chat_id=body.chat_id, title=body.title)
         except crud.GroupAlreadyMonitoredError:
             raise HTTPException(409, "Group already monitored")
+    group_cache.invalidate()
     return GroupOut.model_validate(group)
 
 
@@ -33,6 +35,7 @@ async def remove_group(chat_id: int):
         ok = await crud.remove_group(session, chat_id=chat_id)
     if not ok:
         raise HTTPException(404, "Group not found")
+    group_cache.invalidate()
     return {"detail": "removed"}
 
 
@@ -42,4 +45,5 @@ async def toggle_group(chat_id: int, body: ToggleIn):
         ok = await crud.toggle_group(session, chat_id=chat_id, is_active=body.is_active)
     if not ok:
         raise HTTPException(404, "Group not found")
+    group_cache.invalidate()
     return {"detail": "updated", "is_active": body.is_active}

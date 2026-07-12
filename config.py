@@ -45,6 +45,9 @@ class Settings(BaseSettings):
     # Database
     database_url: str = f"sqlite+aiosqlite:///{BASE_DIR / 'data' / 'userbot.db'}"
 
+    # Message log retention (days, 0 = keep forever)
+    message_log_retention_days: int = 30
+
     # Command reply auto-delete (seconds, 0 = keep forever)
     cmd_delete_after: int = 0
 
@@ -52,6 +55,8 @@ class Settings(BaseSettings):
     download_dir: str = str(BASE_DIR / "downloads")
     download_threads: int = 16
     download_part_size_kb: int = 512
+    # URL 直链下载大小上限（MB，0 = 不限制），防止恶意大文件写满磁盘
+    download_max_size_mb: int = 2048
 
     # Logging
     log_level: str = "INFO"

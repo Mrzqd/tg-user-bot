@@ -11,6 +11,13 @@ from database import crud
 router = APIRouter(prefix="/schedules", tags=["Scheduled Messages"], dependencies=[Depends(verify_api_key)])
 
 
+def _validate_cron(cron_expr: str) -> None:
+    try:
+        sched_service.build_cron_trigger(cron_expr)
+    except Exception as e:
+        raise HTTPException(400, f"无效的 cron 表达式: {e}")
+
+
 @router.get("", response_model=list[ScheduleOut])
 async def list_schedules():
     async with async_session() as session:
@@ -22,6 +29,8 @@ async def list_schedules():
 async def add_schedule(body: ScheduleIn):
     if not body.cron_expr and not body.run_at:
         raise HTTPException(400, "Either cron_expr or run_at must be provided")
+    if body.cron_expr:
+        _validate_cron(body.cron_expr)
     async with async_session() as session:
         sched = await crud.add_schedule(
             session, chat_id=body.chat_id, text=body.text,
@@ -37,6 +46,8 @@ async def update_schedule(schedule_id: int, body: ScheduleUpdate):
     updates = body.model_dump(exclude_none=True)
     if not updates:
         raise HTTPException(400, "No fields to update")
+    if updates.get("cron_expr"):
+        _validate_cron(updates["cron_expr"])
     sched_service.remove_job(schedule_id)
     async with async_session() as session:
         sched = await crud.update_schedule(session, schedule_id, **updates)

@@ -21,6 +21,7 @@ from telethon.tl.types import (
 )
 
 from bot.client import userbot
+from bot import group_cache
 from bot import scheduler as sched_service
 from bot.downloads import (
     FinalizeResult,
@@ -33,6 +34,7 @@ from bot.downloads import (
     mark_media_download_failed,
     mark_media_download_running,
     _clean_filename,
+    _dedup_local_target,
     _existing_file_matches,
     _message_media_size,
     parse_telegram_message_link,
@@ -304,6 +306,7 @@ async def _download_media_parallel(
     message,
     download_dir: Path,
     progress: DownloadProgress | None = None,
+    target_path: Path | None = None,
 ) -> str | None:
     media = getattr(message, "media", None)
     if not isinstance(media, (MessageMediaDocument, MessageMediaPhoto)):
@@ -322,7 +325,8 @@ async def _download_media_parallel(
     request_size = _normalize_part_size(int(settings.download_part_size_kb or 512) * 1024)
     if progress:
         progress.label = f"{progress.label}（{threads} 线程）"
-    target_path = _parallel_target_file_path(download_dir, message)
+    if target_path is None:
+        target_path = _parallel_target_file_path(download_dir, message)
 
     def allocate() -> None:
         with target_path.open("wb") as f:
@@ -384,20 +388,25 @@ async def _download_telegram_media(
     download_dir: Path,
     progress: DownloadProgress | None = None,
 ) -> str | None:
-    target_path = _parallel_target_file_path(download_dir, message)
-    if _existing_file_matches(target_path, _message_media_size(message)):
+    expected_size = _message_media_size(message)
+    filename = _message_media_filename(message)
+    target_path = download_dir / filename
+    # 自动命名(telegram_chat_msg)跨消息唯一，同名即旧数据可覆盖续传；原始文件名冲突则换编号名
+    if not filename.startswith(f"telegram_{getattr(message, 'chat_id', '')}_{getattr(message, 'id', '')}"):
+        target_path = _dedup_local_target(target_path, expected_size)
+    if _existing_file_matches(target_path, expected_size):
         logger.info("[Download] Local Telegram media exists, skip download: {}", target_path)
         return str(target_path)
 
     try:
-        file_path = await _download_media_parallel(message, download_dir, progress)
+        file_path = await _download_media_parallel(message, download_dir, progress, target_path=target_path)
         if file_path:
             return file_path
     except Exception as e:
         logger.warning("[Download] Parallel download failed msg={}: {}, falling back", message.id, e)
 
     if progress:
-        await progress.reset("正在下载 Telegram 媒体资源（兼容模式）", _message_media_size(message))
+        await progress.reset("正在下载 Telegram 媒体资源（兼容模式）", expected_size)
     return await message.download_media(
         file=str(target_path),
         progress_callback=progress.telethon_callback if progress else None,
@@ -527,16 +536,49 @@ async def _download_and_finish_telegram_messages(
             source_message_id=msg_id,
             status="queued",
         ))
-    for idx, (message, record) in enumerate(zip(messages, records), 1):
-        if progress:
-            await progress.reset(f"正在下载 Telegram 媒体资源 ({idx}/{total})", _message_media_size(message))
-        target, error = await _download_and_finish_telegram_message(
-            message, download_dir, trigger_type, progress, record=record,
-        )
+
+    # 流水线（深度 1）：下载第 N+1 个文件的同时上传第 N 个，
+    # 多文件总时长趋近 max(下载总耗时, 上传总耗时) 而非两者之和
+    upload_task: asyncio.Task | None = None
+
+    async def flush_upload() -> None:
+        nonlocal upload_task
+        if upload_task is None:
+            return
+        target, error = await upload_task
+        upload_task = None
         if target:
             targets.append(target)
         if error:
             errors.append(error)
+
+    for idx, (message, record) in enumerate(zip(messages, records), 1):
+        if progress:
+            await progress.reset(f"正在下载 Telegram 媒体资源 ({idx}/{total})", _message_media_size(message))
+            progress.bind_record(record.id, stage="downloading")
+        await mark_media_download_running(record.id)
+        try:
+            file_path = await _download_telegram_media(message, download_dir, progress)
+        except Exception as e:
+            await mark_media_download_failed(record.id, str(e))
+            logger.warning("[Download] Failed to download Telegram media msg={}: {}", getattr(message, "id", 0), e)
+            errors.append(f"下载失败: `{e}`")
+            continue
+        if not file_path:
+            error = "Telegram 未返回文件路径"
+            await mark_media_download_failed(record.id, error)
+            errors.append(f"下载失败: `{error}`")
+            continue
+
+        await flush_upload()
+        # 上传进度写入各自的下载记录，不占用 Telegram 消息进度条
+        upload_progress = DownloadProgress(None, f"正在保存到下载目标 ({idx}/{total})")
+        upload_progress.bind_record(record.id, stage="uploading")
+        upload_task = asyncio.create_task(
+            _finish_media_file(file_path, upload_progress, record.id, None)
+        )
+
+    await flush_upload()
     return targets, errors
 
 
@@ -721,6 +763,7 @@ def register_command_handlers() -> None:
         async with async_session() as session:
             try:
                 await crud.add_group(session, chat_id=chat_id, title=title)
+                group_cache.invalidate()
                 await _reply(event, f"已开始监控: **{title}** (`{chat_id}`)")
             except crud.GroupAlreadyMonitoredError:
                 await _reply(event, f"群组 `{chat_id}` 已在监控中")
@@ -734,6 +777,7 @@ def register_command_handlers() -> None:
         async with async_session() as session:
             removed = await crud.remove_group(session, chat_id=chat_id)
         if removed:
+            group_cache.invalidate()
             await _reply(event, f"已停止监控 `{chat_id}`")
         else:
             await _reply(event, "此群组未在监控列表中")
