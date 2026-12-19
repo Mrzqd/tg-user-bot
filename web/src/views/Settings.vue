@@ -1,7 +1,7 @@
 <template>
   <div class="fade-in">
     <PageHeader title="系统设置" description="媒体下载的存储方式与点赞下载">
-      <button class="btn-primary" :disabled="saving" @click="save">
+      <button class="btn-primary" :disabled="saving || !loaded" @click="save">
         <Icon v-if="saving" name="loader" :size="14" class="animate-spin" />
         {{ saving ? '保存中…' : '保存设置' }}
       </button>
@@ -42,6 +42,9 @@
         <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
           <FormField label="本地目录" hint="相对路径基于程序运行目录">
             <input v-model="form.local_path" class="input-base" placeholder="downloads 或 /data/downloads" />
+          </FormField>
+          <FormField label="最大并发任务数" hint="命令、表情和 Web 重试共享，每个文件占用一个名额，直到保存完成。调低上限不会中断正在运行的任务。">
+            <input v-model.number="form.max_concurrent" class="input-base" type="number" min="1" max="32" step="1" required />
           </FormField>
         </div>
 
@@ -162,7 +165,7 @@
             <FormField label="分片大小（MB）">
               <input v-model.number="form.s3_multipart_chunk_mb" class="input-base" type="number" min="5" max="512" />
             </FormField>
-            <FormField label="上传并发数">
+            <FormField label="单文件上传并发数">
               <input v-model.number="form.s3_max_concurrency" class="input-base" type="number" min="1" max="64" />
             </FormField>
           </div>
@@ -210,6 +213,7 @@ import FormField from '../components/FormField.vue'
 import ToggleSwitch from '../components/ToggleSwitch.vue'
 
 const toast = inject('toast')
+const loaded = ref(false)
 const saving = ref(false)
 const testingWebDav = ref(false)
 const webDavTestMessage = ref('')
@@ -225,6 +229,7 @@ const targetOptions = [
 
 const form = reactive({
   target_type: 'local',
+  max_concurrent: 3,
   local_path: 'downloads',
   keep_local: true,
   webdav_url: '',
@@ -260,6 +265,7 @@ async function load() {
     const data = await api.getDownloadSettings()
     Object.assign(form, {
       target_type: data.target_type,
+      max_concurrent: data.max_concurrent,
       local_path: data.local_path,
       keep_local: data.keep_local,
       webdav_url: data.webdav_url,
@@ -282,12 +288,16 @@ async function load() {
     })
     hasPassword.value = data.has_webdav_password
     hasS3Secret.value = data.has_s3_secret_access_key
+    loaded.value = true
   } catch (e) {
     toast(e.message, 'error')
   }
 }
 
 async function save() {
+  if (!Number.isInteger(form.max_concurrent) || form.max_concurrent < 1 || form.max_concurrent > 32) {
+    return toast('最大并发任务数须为 1 到 32 之间的整数', 'error')
+  }
   saving.value = true
   try {
     const data = await api.updateDownloadSettings(toPayload())

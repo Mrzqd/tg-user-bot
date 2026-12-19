@@ -89,6 +89,7 @@ class TelegramPasswordIn(BaseModel):
 
 class DownloadSettingsIn(BaseModel):
     target_type: str = Field("local", description="local | webdav | s3")
+    max_concurrent: int | None = Field(None, ge=1, le=32)
     local_path: str = ""
     keep_local: bool = True
     webdav_url: str = ""
@@ -182,6 +183,7 @@ class StatusOut(BaseModel):
 
 class DownloadSettingsOut(BaseModel):
     target_type: str
+    max_concurrent: int
     local_path: str
     keep_local: bool
     webdav_url: str
@@ -239,11 +241,23 @@ class MediaDownloadOut(BaseModel):
 
 
 class MediaDownloadStatsOut(BaseModel):
+    total: int = 0
+    max_concurrent: int
     queued: int = 0
     running: int = 0
+    downloading: int = 0
+    uploading: int = 0
     completed: int = 0
+    completed_bytes: int = 0
     failed: int = 0
+    download_speed_bps: int = 0
+    upload_speed_bps: int = 0
     total_speed_bps: int = 0
+
+
+class MediaDownloadOverviewOut(BaseModel):
+    items: list[MediaDownloadOut]
+    stats: MediaDownloadStatsOut
 
 
 class WebLoginOut(BaseModel):

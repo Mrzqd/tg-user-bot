@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import asyncio
 import unittest
 from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
 
 try:
     from bot.handlers import reactions
@@ -163,6 +165,36 @@ class ReactionDownloadTest(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         reactions._processed_reactions.clear()
         reactions._inflight_reactions.clear()
+
+    async def test_simultaneous_reactions_to_one_album_share_one_batch(self):
+        chat = SimpleNamespace(id=42)
+        messages = [SimpleNamespace(id=i, chat_id=42, grouped_id=77, media=True) for i in (10, 11)]
+        config = SimpleNamespace(reaction_notify_chat_id=123)
+        started, release = asyncio.Event(), asyncio.Event()
+
+        async def download(*args):
+            started.set()
+            await release.wait()
+            return ["a", "b"], []
+
+        with patch.multiple(
+            reactions,
+            _create_download_progress=AsyncMock(return_value=(None, None)),
+            get_download_dir=AsyncMock(return_value="/tmp"),
+            _media_group_messages=AsyncMock(return_value=messages),
+            _download_and_finish_telegram_messages=AsyncMock(side_effect=download),
+            _notify_download_success=AsyncMock(),
+        ):
+            first = asyncio.create_task(reactions._process_reacted_media(chat, messages[0], 10, config, "test"))
+            try:
+                await asyncio.wait_for(started.wait(), timeout=2)
+                await asyncio.wait_for(reactions._process_reacted_media(chat, messages[1], 11, config, "test"), timeout=2)
+            finally:
+                release.set()
+                await first
+            reactions._download_and_finish_telegram_messages.assert_awaited_once()
+            self.assertFalse(reactions._inflight_reactions)
+            self.assertEqual(len(reactions._processed_reactions), 2)
 
     async def test_process_reacted_media_uses_progress_notification(self):
         chat = SimpleNamespace(id=1001, title="group-a")

@@ -1,10 +1,12 @@
 <template>
   <div class="fade-in">
-    <PageHeader title="媒体资源" description="下载队列、实时进度与失败重试">
-      <select v-model="statusFilter" class="input-base !w-32" @change="page = 0; load()">
+    <PageHeader title="媒体资源" :description="summary">
+      <select v-model="statusFilter" aria-label="筛选下载状态" class="input-base !w-32" @change="page = 0; load()">
         <option value="">全部状态</option>
+        <option value="running">全部运行中</option>
+        <option value="downloading">下载中</option>
+        <option value="uploading">上传中</option>
         <option value="queued">排队中</option>
-        <option value="running">下载中</option>
         <option value="completed">已完成</option>
         <option value="failed">失败</option>
       </select>
@@ -15,11 +17,12 @@
     </PageHeader>
 
     <!-- 概览：队列与实时速度 -->
-    <div class="grid grid-cols-2 lg:grid-cols-4 gap-3 mb-5">
+    <div class="grid grid-cols-2 sm:grid-cols-3 xl:grid-cols-5 gap-3 mb-5">
       <button
         v-for="card in statCards"
         :key="card.status"
         type="button"
+        :aria-pressed="statusFilter === card.status"
         class="card !p-4 flex items-center gap-3 text-left cursor-pointer transition-all duration-150 hover:border-border-strong"
         :class="statusFilter === card.status ? '!border-accent/60 ring-1 ring-accent/25' : ''"
         @click="toggleFilter(card.status)"
@@ -29,8 +32,10 @@
         </div>
         <div class="min-w-0">
           <div class="text-xl font-bold leading-tight tabular-nums">{{ stats[card.status] }}</div>
-          <div class="text-[11px] text-dim truncate">
-            {{ card.label }}<template v-if="card.status === 'running' && stats.total_speed_bps"> · {{ fmtSpeed(stats.total_speed_bps) }}</template>
+          <div class="text-[11px] text-dim">
+            {{ card.label }}
+            <span v-if="card.speed" class="whitespace-nowrap"> · {{ fmtSpeed(stats[card.speed]) || '0 B/s' }}</span>
+            <span v-if="card.status === 'completed' && stats.completed_bytes" class="whitespace-nowrap"> · {{ fmtBytes(stats.completed_bytes) }}</span>
           </div>
         </div>
       </button>
@@ -65,7 +70,7 @@
                 <template v-if="item.status === 'running'">
                   <div class="flex items-center justify-between gap-3 mb-1.5">
                     <span class="text-xs font-medium text-warn whitespace-nowrap">{{ stageLabel(item) }}</span>
-                    <span class="text-[11px] text-faint font-mono whitespace-nowrap">{{ fmtSpeed(item.speed_bps) || '— /s' }}</span>
+                    <span class="text-[11px] text-faint font-mono whitespace-nowrap">{{ fmtSpeed(item.speed_bps) || '0 B/s' }}</span>
                   </div>
                   <div class="h-1.5 rounded-full bg-bg-input overflow-hidden w-44">
                     <div
@@ -77,7 +82,7 @@
                     <div v-else class="h-full w-full bg-warn/35 animate-pulse"></div>
                   </div>
                   <div class="text-[11px] text-faint mt-1 font-mono whitespace-nowrap">
-                    {{ fmtBytes(item.downloaded_bytes) || '0 B' }}<template v-if="item.total_bytes"> / {{ fmtBytes(item.total_bytes) }}</template>
+                    {{ item.downloaded_bytes ? fmtBytes(item.downloaded_bytes) : '0 B' }}<template v-if="item.total_bytes"> / {{ fmtBytes(item.total_bytes) }}</template>
                   </div>
                 </template>
                 <!-- 其它状态：徽章 -->
@@ -112,11 +117,11 @@
                 <div class="flex justify-end">
                   <button
                     class="btn-ghost !h-7 !px-2.5 !text-xs"
-                    :disabled="busyId === item.id || item.status === 'running' || item.status === 'queued'"
+                    :disabled="busyIds.has(item.id) || item.status === 'running' || item.status === 'queued'"
                     @click="retry(item)"
                   >
-                    <Icon name="retry" :size="12" :class="busyId === item.id ? 'animate-spin' : ''" />
-                    {{ busyId === item.id ? '提交中' : '重试' }}
+                    <Icon name="retry" :size="12" :class="busyIds.has(item.id) ? 'animate-spin' : ''" />
+                    {{ busyIds.has(item.id) ? '提交中' : '重试' }}
                   </button>
                 </div>
               </td>
@@ -130,14 +135,14 @@
     <TablePagination
       v-if="loaded && (page > 0 || downloads.length)"
       :page="page"
-      :has-more="downloads.length >= pageSize"
+      :has-more="(page + 1) * pageSize < filteredCount"
       @change="p => { page = p; load() }"
     />
   </div>
 </template>
 
 <script setup>
-import { inject, onMounted, onUnmounted, ref } from 'vue'
+import { computed, inject, onMounted, onUnmounted, ref } from 'vue'
 import { api } from '../api.js'
 import { fmtDate, fmtBytes, fmtDuration, fmtSpeed } from '../format.js'
 import Icon from '../components/Icon.vue'
@@ -147,23 +152,30 @@ import TablePagination from '../components/TablePagination.vue'
 
 const toast = inject('toast')
 const downloads = ref([])
-const stats = ref({ queued: 0, running: 0, completed: 0, failed: 0, total_speed_bps: 0 })
+const stats = ref({ total: 0, queued: 0, running: 0, downloading: 0, uploading: 0, completed: 0, failed: 0 })
 const statusFilter = ref('')
+const summary = computed(() => stats.value.max_concurrent
+  ? `共 ${stats.value.total} 条记录 · 运行中 ${stats.value.running} / ${stats.value.max_concurrent}`
+  : '下载队列、实时进度与失败重试')
+const filteredCount = computed(() => stats.value[statusFilter.value || 'total'])
 const loaded = ref(false)
 const loading = ref(false)
-const busyId = ref(0)
+const busyIds = ref(new Set())
 const page = ref(0)
 const pageSize = 50
 let timer = 0
+let requestId = 0
+let disposed = false
 
 const statCards = [
-  { status: 'running', label: '下载中', icon: 'download', tint: 'bg-warn/12 text-warn' },
+  { status: 'downloading', label: '下载中', speed: 'download_speed_bps', icon: 'download', tint: 'bg-warn/12 text-warn' },
+  { status: 'uploading', label: '上传中', speed: 'upload_speed_bps', icon: 'upload', tint: 'bg-violet/12 text-violet' },
   { status: 'queued', label: '排队中', icon: 'clock', tint: 'bg-accent/12 text-accent' },
   { status: 'completed', label: '已完成', icon: 'check-circle', tint: 'bg-ok/12 text-ok' },
   { status: 'failed', label: '失败', icon: 'alert-circle', tint: 'bg-err/12 text-err' },
 ]
 
-const statusText = (s) => ({ queued: '排队中', running: '下载中', completed: '已完成', failed: '失败' }[s] || s || '—')
+const statusText = (s) => ({ queued: '排队中', running: '运行中', completed: '已完成', failed: '失败' }[s] || s || '—')
 const sourceText = (s) => ({ telegram_media: 'Telegram 媒体', telegram_message_link: '消息链接', http_url: '网页链接' }[s] || s || '—')
 const triggerText = (s) => ({ command: '命令', reaction: '表情', web: '控制台' }[s] || s || '—')
 const statusClass = (s) => {
@@ -192,46 +204,61 @@ function toggleFilter(status) {
 
 // background = 定时静默刷新：不显示 loading、失败不弹错误，避免界面闪烁和错误刷屏
 async function load(background = false) {
+  if (disposed) return
+  const current = ++requestId
+  window.clearTimeout(timer)
   if (!background) loading.value = true
   const params = { limit: pageSize, offset: page.value * pageSize }
   if (statusFilter.value) params.status = statusFilter.value
   try {
-    const [list, stat] = await Promise.all([api.getDownloads(params), api.getDownloadStats()])
-    downloads.value = list
+    const { items: list, stats: stat } = await api.getDownloadOverview(params)
+    if (current !== requestId) return
     stats.value = stat
+    const lastPage = Math.max(0, Math.ceil(filteredCount.value / pageSize) - 1)
+    if (page.value > lastPage) {
+      page.value = lastPage
+      return load(background)
+    }
+    downloads.value = list
   } catch (e) {
-    if (!background) toast(e.message, 'error')
+    if (current === requestId && !background) toast(e.message, 'error')
   } finally {
-    loading.value = false
-    loaded.value = true
+    if (current === requestId) {
+      loading.value = false
+      loaded.value = true
+      scheduleNext()
+    }
   }
 }
 
 // 有活跃任务时 2s 刷新进度，空闲时降到 6s
 function scheduleNext() {
+  if (disposed) return
   const active = (stats.value.running + stats.value.queued) > 0
-  timer = window.setTimeout(async () => {
-    if (!document.hidden) await load(true)
-    scheduleNext()
+  timer = window.setTimeout(() => {
+    if (document.hidden) scheduleNext()
+    else load(true)
   }, active ? 2000 : 6000)
 }
 
 async function retry(item) {
-  busyId.value = item.id
+  if (busyIds.value.has(item.id)) return
+  busyIds.value.add(item.id)
   try {
-    await api.retryDownload(item.id)
+    await api.retryDownload(item.id, item.retry_count)
     toast('已提交重试')
-    await load(true)
   } catch (e) {
     toast(e.message, 'error')
   } finally {
-    busyId.value = 0
+    await load(true)
+    busyIds.value.delete(item.id)
   }
 }
 
-onMounted(async () => {
-  await load()
-  scheduleNext()
+onMounted(() => load())
+onUnmounted(() => {
+  disposed = true
+  requestId++
+  window.clearTimeout(timer)
 })
-onUnmounted(() => window.clearTimeout(timer))
 </script>

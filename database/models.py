@@ -88,7 +88,7 @@ class MediaDownload(Base):
     source_chat: Mapped[str] = mapped_column(String(255), default="")
     source_message_id: Mapped[int] = mapped_column(BigInteger, default=0)
     trigger_type: Mapped[str] = mapped_column(String(40), index=True, default="")
-    status: Mapped[str] = mapped_column(String(20), index=True, default="pending")
+    status: Mapped[str] = mapped_column(String(20), index=True, default="queued")
     target_type: Mapped[str] = mapped_column(String(20), default="")
     target_path: Mapped[str] = mapped_column(Text, default="")
     local_path: Mapped[str] = mapped_column(Text, default="")

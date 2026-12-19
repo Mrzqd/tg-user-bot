@@ -46,6 +46,12 @@ class S3DownloadUnitTest(unittest.TestCase):
                     calls["transfer_client"] = client
                     calls["transfer_config_obj"] = config
 
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *args):
+                    calls["closed"] = True
+
                 def upload_file(self, filename, bucket, key, extra_args=None, callback=None):
                     calls["upload"] = (filename, bucket, key)
                     calls["extra_args"] = extra_args
@@ -116,6 +122,7 @@ class S3DownloadUnitTest(unittest.TestCase):
         self.assertEqual(calls["upload"][1:], ("media", "local/tg/video.mp4"))
         self.assertEqual(calls["extra_args"], {"ContentType": "video/mp4"})
         self.assertEqual(progress_values, [40, 100])
+        self.assertTrue(calls["closed"])
 
     def test_upload_skips_when_s3_object_exists(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

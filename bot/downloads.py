@@ -8,9 +8,11 @@ import re
 import ssl
 import threading
 import time
+from contextlib import ExitStack, asynccontextmanager, contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, unquote, urljoin, urlparse
 from urllib.request import (
@@ -40,6 +42,7 @@ MEDIA_EXTENSIONS = {
 
 
 SETTING_TARGET_TYPE = "download.target_type"
+SETTING_MAX_CONCURRENT = "download.max_concurrent"
 SETTING_LOCAL_PATH = "download.local_path"
 SETTING_KEEP_LOCAL = "download.keep_local"
 SETTING_WEBDAV_URL = "download.webdav_url"
@@ -63,6 +66,7 @@ WEBDAV_UPLOAD_BLOCK_SIZE = 4 * 1024 * 1024
 
 DOWNLOAD_SETTING_KEYS = [
     SETTING_TARGET_TYPE,
+    SETTING_MAX_CONCURRENT,
     SETTING_LOCAL_PATH,
     SETTING_KEEP_LOCAL,
     SETTING_WEBDAV_URL,
@@ -107,15 +111,75 @@ class DownloadSettings:
     reaction_enabled: bool = False
     reaction_emoji: str = "👍"
     reaction_notify_chat_id: int = 0
+    max_concurrent: int = 3
+
+
+class DownloadLimiter:
+    """One slot per file from transfer start through local/remote save."""
+
+    def __init__(self):
+        self.loop = asyncio.get_running_loop()
+        self.limit = 0  # 首次读取配置后才开放名额
+        self.active = 0
+        self.condition = asyncio.Condition()
+
+    async def resize(self, limit: int) -> None:
+        async with self.condition:
+            self.limit = limit
+            self.condition.notify_all()
+
+    @asynccontextmanager
+    async def slot(self):
+        async with self.condition:
+            await self.condition.wait_for(lambda: self.active < self.limit)
+            self.active += 1
+        try:
+            yield
+        finally:
+            async with self.condition:
+                self.active -= 1
+                self.condition.notify_all()
+
+
+_limiter: DownloadLimiter | None = None
+
+
+async def get_download_limiter() -> DownloadLimiter:
+    global _limiter
+    loop = asyncio.get_running_loop()
+    if _limiter is None or _limiter.loop is not loop:
+        _limiter = DownloadLimiter()
+    limiter = _limiter
+    if not limiter.limit:
+        # 同时到达的首批任务共用一次配置读取。
+        async with limiter.condition:
+            if not limiter.limit:
+                limiter.limit = (await get_download_settings()).max_concurrent
+    return limiter
 
 
 class FinalizeResult(str):
-    def __new__(cls, value: str, existed: bool = False, verified: bool = True):
+    def __new__(cls, value: str, existed: bool = False, verified: bool = True, target_type: str = ""):
         obj = str.__new__(cls, value)
         obj.existed = existed
+        obj.target_type = target_type
         # verified=False 表示远端同名文件存在但大小无法确认，不可据此删除本地副本
         obj.verified = verified
         return obj
+
+
+async def finish_on_cancel(coroutine):
+    """取消时先等本次不可中断的文件操作或数据库事务退出，再释放资源。"""
+    task = asyncio.create_task(coroutine)
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        await asyncio.gather(task, return_exceptions=True)
+        raise
+
+
+async def run_transfer_thread(func, *args):
+    return await finish_on_cancel(asyncio.to_thread(func, *args))
 
 
 class ProgressFileReader:
@@ -192,9 +256,14 @@ async def get_download_settings() -> DownloadSettings:
     target_type = values.get(SETTING_TARGET_TYPE) or "local"
     if target_type not in {"local", "webdav", "s3"}:
         target_type = "local"
+    try:
+        limit = int(values.get(SETTING_MAX_CONCURRENT) or settings.download_max_concurrent)
+    except ValueError:
+        limit = settings.download_max_concurrent
 
     return DownloadSettings(
         target_type=target_type,
+        max_concurrent=limit if 1 <= limit <= 32 else settings.download_max_concurrent,
         local_path=values.get(SETTING_LOCAL_PATH) or settings.download_dir,
         keep_local=_to_bool(values.get(SETTING_KEEP_LOCAL), True),
         webdav_url=values.get(SETTING_WEBDAV_URL) or "",
@@ -221,8 +290,11 @@ async def save_download_settings(new_settings: DownloadSettings) -> None:
     from database import crud
     from database.engine import async_session
 
+    if not 1 <= new_settings.max_concurrent <= 32:
+        raise ValueError("最大并发任务数应在 1 到 32 之间")
     values = {
         SETTING_TARGET_TYPE: new_settings.target_type,
+        SETTING_MAX_CONCURRENT: str(new_settings.max_concurrent),
         SETTING_LOCAL_PATH: new_settings.local_path,
         SETTING_KEEP_LOCAL: "1" if new_settings.keep_local else "0",
         SETTING_WEBDAV_URL: new_settings.webdav_url,
@@ -246,6 +318,8 @@ async def save_download_settings(new_settings: DownloadSettings) -> None:
 
     async with async_session() as session:
         await crud.set_settings(session, values)
+    limiter = await get_download_limiter()
+    await limiter.resize(new_settings.max_concurrent)
 
 
 async def get_download_dir() -> Path:
@@ -269,6 +343,8 @@ def _url_extension(url: str) -> str:
 
 
 def _is_media_resource(content_type: str, url: str, content_disposition: str = "") -> bool:
+    if content_type in {"text/html", "application/xhtml+xml"}:
+        return False
     if content_type.startswith(MEDIA_MIME_PREFIXES) or content_type in MEDIA_MIME_TYPES:
         return True
 
@@ -281,7 +357,7 @@ def _is_media_resource(content_type: str, url: str, content_disposition: str = "
     if _url_extension(url) in MEDIA_EXTENSIONS:
         return True
 
-    return bool(content_disposition and "attachment" in content_disposition.lower() and content_type != "text/html")
+    return bool(content_disposition and "attachment" in content_disposition.lower())
 
 
 def _filename_from_content_disposition(content_disposition: str) -> str | None:
@@ -367,11 +443,15 @@ def _message_media_size(message) -> int | None:
 
     photo = getattr(media, "photo", None)
     if photo and getattr(photo, "sizes", None):
+        video_sizes = [size.size for size in getattr(photo, "video_sizes", None) or [] if getattr(size, "size", 0)]
+        if video_sizes:
+            return max(video_sizes)
         sizes = []
         for size in photo.sizes:
             value = getattr(size, "size", None)
             if value:
                 sizes.append(int(value))
+            sizes.extend(getattr(size, "sizes", None) or [])
         if sizes:
             return max(sizes)
 
@@ -391,27 +471,17 @@ def _message_media_filename(message) -> str:
         return f"telegram_{message.chat_id}_{message.id}{ext}"
 
     if getattr(media, "photo", None):
-        return f"telegram_{message.chat_id}_{message.id}.jpg"
+        ext = "mp4" if getattr(media.photo, "video_sizes", None) else "jpg"
+        return f"telegram_{message.chat_id}_{message.id}.{ext}"
 
     return f"telegram_{message.chat_id}_{message.id}.bin"
 
 
-def _telegram_target_file_path(download_dir: Path, message) -> Path:
-    return download_dir / _message_media_filename(message)
-
-
 def _is_auto_named(filename: str, message) -> bool:
-    """telegram_{chat}_{msg} 自动命名跨消息唯一，同名即本消息旧数据（可覆盖续传）。"""
-    return filename.startswith(f"telegram_{getattr(message, 'chat_id', '')}_{getattr(message, 'id', '')}")
-
-
-def _telegram_dedup_target(download_dir: Path, message, expected_size: int | None) -> Path:
-    filename = _message_media_filename(message)
-    target = download_dir / filename
-    if _is_auto_named(filename, message):
-        return target
-    # 原始文件名可能跨消息冲突：同名不同大小时换编号名，避免覆盖别的文件
-    return _dedup_local_target(target, expected_size)
+    document = getattr(message.media, "document", None)
+    if any(getattr(attr, "file_name", "") for attr in getattr(document, "attributes", None) or []):
+        return False
+    return Path(filename).stem == f"telegram_{getattr(message, 'chat_id', '')}_{getattr(message, 'id', '')}"
 
 
 def _target_file_path(download_dir: Path, url: str, headers) -> Path:
@@ -432,12 +502,11 @@ def _target_file_path(download_dir: Path, url: str, headers) -> Path:
 
 
 def _existing_file_matches(path: Path, expected_size: int | None = None) -> bool:
-    if not path.exists():
+    if not path.is_file() or path.is_symlink():
         return False
-    if expected_size is None or expected_size <= 0:
-        return True
     try:
-        return path.stat().st_size == expected_size
+        size = path.stat().st_size
+        return size == expected_size if expected_size is not None else size > 0
     except OSError:
         return False
 
@@ -447,25 +516,42 @@ def _numbered_name(filename: str, index: int) -> str:
     return f"{p.stem}-{index}{p.suffix}"
 
 
-def _dedup_local_target(path: Path, expected_size: int | None) -> Path:
-    """同名但大小不同的本地文件不覆盖，改用 stem-N 后缀；大小相同视为同一文件复用。"""
-    if expected_size is None or expected_size <= 0 or not path.exists():
-        return path
+_reserved_paths: set[Path] = set()
+_path_lock = threading.Lock()
+
+
+@contextmanager
+def reserve_download_path(path: Path, expected_size: int | None, *, auto_named: bool = False):
+    """线程与事件循环共同分配文件名，保留至上传和本地清理结束。"""
+    with _path_lock:
+        for index in range(1000):
+            candidate = path if not index else path.with_name(_numbered_name(path.name, index))
+            key = candidate.absolute()
+            if key in _reserved_paths or candidate.is_symlink():
+                continue
+            if not candidate.exists() or (auto_named and not index and candidate.is_file()):
+                break
+            if expected_size is not None and _existing_file_matches(candidate, expected_size):
+                break
+        else:
+            raise RuntimeError(f"同名文件过多，无法分配文件名: {path.name}")
+        _reserved_paths.add(key)
     try:
-        if path.stat().st_size == expected_size:
-            return path
-    except OSError:
-        return path
-    for i in range(1, 1000):
-        candidate = path.with_name(_numbered_name(path.name, i))
-        if not candidate.exists():
-            return candidate
-        try:
-            if candidate.stat().st_size == expected_size:
-                return candidate
-        except OSError:
-            continue
-    return path.with_name(_numbered_name(path.name, int(time.time())))
+        yield candidate
+    finally:
+        with _path_lock:
+            _reserved_paths.remove(key)
+
+
+@contextmanager
+def partial_download_path(directory: Path):
+    # 分片下载会预分配完整大小。只有校验通过后才能以最终文件名对外可见。
+    with NamedTemporaryFile(dir=directory, prefix=".tg-", suffix=".part", delete=False) as tmp:
+        path = Path(tmp.name)
+    try:
+        yield path
+    finally:
+        path.unlink(missing_ok=True)
 
 
 def _url_request(url: str, method: str = "GET") -> Request:
@@ -479,52 +565,46 @@ def _url_request(url: str, method: str = "GET") -> Request:
     )
 
 
-def download_media_url(url: str, download_dir: Path, progress=None) -> str | None:
+def download_media_url(url: str, download_dir: Path, progress=None, files=None) -> str | None:
     from config import settings
 
-    max_bytes = settings.download_max_size_mb * 1024 * 1024 if settings.download_max_size_mb > 0 else 0
-    target_path = None
-    try:
-        # 直接 GET（urlopen 自动跟随重定向），从响应头判断媒体性，非媒体不读 body 即返回
-        with urlopen(_url_request(url), timeout=30) as response:
-            response_url = response.geturl()
-            content_type = _content_type(response.headers)
-            content_disposition = response.headers.get("Content-Disposition") or ""
-            if not _is_media_resource(content_type, response_url, content_disposition):
-                return None
+    max_bytes = max(0, settings.download_max_size_mb) * 1024 * 1024
+    with urlopen(_url_request(url), timeout=30) as response, ExitStack() as local:
+        response_url = response.geturl()
+        content_type = _content_type(response.headers)
+        content_disposition = response.headers.get("Content-Disposition") or ""
+        if not _is_media_resource(content_type, response_url, content_disposition):
+            return None
 
-            target_path = _target_file_path(download_dir, response_url, response.headers)
-            content_length = response.headers.get("Content-Length")
-            expected_size = int(content_length) if content_length and content_length.isdigit() else None
-            if max_bytes and expected_size and expected_size > max_bytes:
-                target_path = None
-                raise ValueError(
-                    f"资源大小 {expected_size // (1024 * 1024)}MB 超出限制 {settings.download_max_size_mb}MB"
-                )
-            target_path = _dedup_local_target(target_path, expected_size)
-            if _existing_file_matches(target_path, expected_size):
-                logger.info("[Download] Local URL media exists, skip download: {}", target_path)
-                return str(target_path)
-            downloaded = 0
-            if progress and content_length and content_length.isdigit():
-                progress.thread_callback(0, int(content_length))
-            with target_path.open("wb") as f:
-                while True:
-                    chunk = response.read(1024 * 128)
-                    if not chunk:
-                        break
-                    f.write(chunk)
+        path = _target_file_path(download_dir, response_url, response.headers)
+        content_length = response.headers.get("Content-Length")
+        expected_size = int(content_length) if content_length and content_length.isdigit() else None
+        if expected_size == 0:
+            raise ValueError("链接返回了空文件")
+        if max_bytes and expected_size and expected_size > max_bytes:
+            raise ValueError(f"资源大小超出限制 {settings.download_max_size_mb}MB")
+        target = (files or local).enter_context(reserve_download_path(path, expected_size))
+        if _existing_file_matches(target, expected_size):
+            logger.info("[Download] Local URL media exists, skip download: {}", target)
+            return str(target)
+        downloaded = 0
+        if progress and expected_size:
+            progress.thread_callback(0, expected_size)
+        with partial_download_path(download_dir) as temp:
+            with temp.open("wb") as f:
+                while chunk := response.read(1024 * 128):
                     downloaded += len(chunk)
                     if max_bytes and downloaded > max_bytes:
                         raise ValueError(f"下载超出大小限制 {settings.download_max_size_mb}MB，已中断")
+                    f.write(chunk)
                     if progress:
                         progress.thread_callback(downloaded)
-    except Exception:
-        if target_path and target_path.exists():
-            target_path.unlink(missing_ok=True)
-        raise
-
-    return str(target_path) if target_path else None
+            if expected_size is not None and downloaded != expected_size:
+                raise ValueError(f"下载不完整，预期 {expected_size} 字节，实际 {downloaded} 字节")
+            if not downloaded:
+                raise ValueError("链接返回了空文件")
+            temp.replace(target)
+        return str(target)
 
 
 def download_first_media_url(
@@ -559,19 +639,11 @@ def download_first_media_url(
 
 
 async def download_telegram_media_message(message, progress=None) -> str | None:
+    from bot.handlers.commands import _download_telegram_media
+
     if not getattr(message, "media", None):
         return None
-
-    download_dir = await get_download_dir()
-    expected_size = _message_media_size(message)
-    target = _telegram_dedup_target(download_dir, message, expected_size)
-    if _existing_file_matches(target, expected_size):
-        logger.info("[Download] Local Telegram media exists, skip download: {}", target)
-        return str(target)
-    return await message.download_media(
-        file=str(target),
-        progress_callback=progress.telethon_callback if progress else None,
-    )
+    return await _download_telegram_media(message, await get_download_dir(), progress)
 
 
 async def download_telegram_message_link(url: str, progress=None) -> tuple[str | None, str, str]:
@@ -825,7 +897,7 @@ def _s3_object_size(client, bucket: str, key: str) -> int | None:
         head = client.head_object(Bucket=bucket, Key=key)
     except Exception as e:
         response = getattr(e, "response", None) or {}
-        error = response.get("Error") if isinstance(response, dict) else {}
+        error = (response.get("Error") or {}) if isinstance(response, dict) else {}
         code = str(error.get("Code", ""))
         status = response.get("ResponseMetadata", {}).get("HTTPStatusCode") if isinstance(response, dict) else None
         if code in {"404", "NoSuchKey", "NotFound"} or status == 404:
@@ -859,15 +931,14 @@ def _get_s3_client(download_settings: DownloadSettings, addressing_style: str):
     with _s3_client_lock:
         if _s3_client_cache and _s3_client_cache[0] == cache_key:
             return _s3_client_cache[1]
-    client = boto3.client(
-        "s3",
-        endpoint_url=download_settings.s3_endpoint_url or None,
-        region_name=download_settings.s3_region or None,
-        aws_access_key_id=download_settings.s3_access_key_id,
-        aws_secret_access_key=download_settings.s3_secret_access_key,
-        config=Config(s3={"addressing_style": addressing_style}),
-    )
-    with _s3_client_lock:
+        client = boto3.client(
+            "s3",
+            endpoint_url=download_settings.s3_endpoint_url or None,
+            region_name=download_settings.s3_region or None,
+            aws_access_key_id=download_settings.s3_access_key_id,
+            aws_secret_access_key=download_settings.s3_secret_access_key,
+            config=Config(s3={"addressing_style": addressing_style}),
+        )
         _s3_client_cache = (cache_key, client)
     return client
 
@@ -930,21 +1001,21 @@ def _upload_s3_file(local_file: Path, download_settings: DownloadSettings, progr
         nonlocal uploaded
         with progress_lock:
             uploaded += int(delta or 0)
-            current = uploaded
-        if progress_callback:
-            progress_callback(current)
+            if progress_callback:
+                progress_callback(max(0, min(uploaded, local_size)))
 
     extra_args = {}
     content_type = _path_mime(local_file)
     if content_type:
         extra_args["ContentType"] = content_type
-    transfer.upload_file(
-        str(local_file),
-        download_settings.s3_bucket,
-        key,
-        extra_args=extra_args or None,
-        callback=on_progress,
-    )
+    with transfer:
+        transfer.upload_file(
+            str(local_file),
+            download_settings.s3_bucket,
+            key,
+            extra_args=extra_args or None,
+            callback=on_progress,
+        )
     logger.info(
         "[S3] Uploaded {} -> bucket={} key={} chunk={} concurrency={}",
         local_file, download_settings.s3_bucket, key, chunk_size, concurrency,
@@ -956,22 +1027,29 @@ async def finalize_download(local_file: str | Path, progress=None) -> str:
     file_path = Path(local_file)
     download_settings = await get_download_settings()
     if download_settings.target_type == "local":
-        return FinalizeResult(str(file_path))
+        return FinalizeResult(str(file_path), target_type="local")
 
+    if progress:
+        await progress.reset("正在保存到下载目标", file_path.stat().st_size, stage="uploading")
     progress_callback = getattr(progress, "thread_callback", None) if progress else None
     if download_settings.target_type == "webdav":
-        target_url = await asyncio.to_thread(_upload_webdav_file, file_path, download_settings, progress_callback)
+        target_url = await run_transfer_thread(_upload_webdav_file, file_path, download_settings, progress_callback)
         logger.info("[WebDAV] Finalized {} -> {}", file_path, target_url)
     elif download_settings.target_type == "s3":
-        target_url = await asyncio.to_thread(_upload_s3_file, file_path, download_settings, progress_callback)
+        target_url = await run_transfer_thread(_upload_s3_file, file_path, download_settings, progress_callback)
     else:
-        return FinalizeResult(str(file_path))
+        return FinalizeResult(str(file_path), target_type="local")
     if not download_settings.keep_local:
         # existed 且大小已验证一致 → 远端确有同内容文件，本地可删；
         # 大小未知(verified=False)时保守保留，避免误删唯一副本
         if not getattr(target_url, "existed", False) or getattr(target_url, "verified", True):
             file_path.unlink(missing_ok=True)
-    return target_url
+    return FinalizeResult(
+        target_url,
+        existed=getattr(target_url, "existed", False),
+        verified=getattr(target_url, "verified", True),
+        target_type=download_settings.target_type,
+    )
 
 
 def telegram_source_url(chat_id, message_id: int) -> str:
@@ -1021,9 +1099,8 @@ async def create_media_download_record(
     from database import crud
     from database.engine import async_session
 
-    now = _now_cst()
     async with async_session() as session:
-        item = await crud.create_media_download(
+        return await crud.create_media_download(
             session,
             source_type=source_type,
             trigger_type=trigger_type,
@@ -1032,9 +1109,14 @@ async def create_media_download_record(
             source_message_id=source_message_id,
             status=status,
         )
-        if status == "running":
-            item = await crud.update_media_download(session, item.id, started_at=now, error="")
-        return item
+
+
+async def queue_media_downloads(sources: list[dict]):
+    from database import crud
+    from database.engine import async_session
+
+    async with async_session() as session:
+        return await crud.create_queued_downloads(session, sources)
 
 
 async def mark_media_download_completed(
@@ -1044,20 +1126,21 @@ async def mark_media_download_completed(
     file_size: int | None = None,
     mime_type: str | None = None,
     source_url: str | None = None,
+    attempt: int | None = None,
 ) -> None:
     from database import crud
     from database.engine import async_session
 
     completed_at = _now_cst()
     local_path_obj = Path(local_path)
-    download_settings = await get_download_settings()
+    target_type = getattr(target_path, "target_type", None) or (await get_download_settings()).target_type
     async with async_session() as session:
         item = await crud.get_media_download(session, download_id)
         if not item:
             return
         values = {
             "status": "completed",
-            "target_type": download_settings.target_type,
+            "target_type": target_type,
             "target_path": target_path,
             "local_path": str(local_path_obj),
             "file_name": local_path_obj.name,
@@ -1074,10 +1157,10 @@ async def mark_media_download_completed(
         values["total_bytes"] = final_size
         if source_url is not None:
             values["source_url"] = source_url
-        await crud.update_media_download(session, download_id, **values)
+        await crud.transition_media_download(session, download_id, ["running"], attempt=attempt, **values)
 
 
-async def mark_media_download_failed(download_id: int, error: str) -> None:
+async def mark_media_download_failed(download_id: int, error: str, attempt: int | None = None) -> None:
     from database import crud
     from database.engine import async_session
 
@@ -1086,9 +1169,11 @@ async def mark_media_download_failed(download_id: int, error: str) -> None:
         item = await crud.get_media_download(session, download_id)
         if not item:
             return
-        await crud.update_media_download(
+        await crud.transition_media_download(
             session,
             download_id,
+            ["queued", "running"],
+            attempt=attempt,
             status="failed",
             error=str(error)[:2000],
             completed_at=completed_at,
@@ -1098,22 +1183,23 @@ async def mark_media_download_failed(download_id: int, error: str) -> None:
         )
 
 
-async def mark_media_download_running(download_id: int) -> None:
+async def mark_media_download_running(download_id: int, attempt: int | None = None):
     """Queued -> running transition, resetting live progress fields."""
     from database import crud
     from database.engine import async_session
 
     async with async_session() as session:
-        await crud.update_media_download(
+        return await crud.transition_media_download(
             session,
             download_id,
+            ["queued"],
+            attempt=attempt,
             status="running",
             started_at=_now_cst(),
             completed_at=None,
             duration_ms=0,
             error="",
             downloaded_bytes=0,
-            total_bytes=0,
             speed_bps=0,
             stage="downloading",
         )
@@ -1128,22 +1214,30 @@ async def fail_stale_media_downloads() -> int:
         return await crud.fail_stale_media_downloads(session, error="服务重启导致下载中断，请重试")
 
 
-async def queue_media_download_retry(download_id: int):
+class DownloadRetryConflict(Exception):
+    pass
+
+
+async def queue_media_download_retry(download_id: int, expected_retry_count: int | None = None):
     from database import crud
     from database.engine import async_session
+    from database.models import MediaDownload
 
     async with async_session() as session:
-        item = await crud.get_media_download(session, download_id)
-        if not item:
-            return None
-        if item.status in {"queued", "running"}:
-            return item
-        return await crud.update_media_download(
+        item = await crud.transition_media_download(
             session,
             download_id,
+            ["failed", "completed"],
+            attempt=expected_retry_count,
             status="queued",
             error="",
-            retry_count=item.retry_count + 1,
+            retry_count=MediaDownload.retry_count + 1,
+            target_type="",
+            target_path="",
+            local_path="",
+            file_name="",
+            file_size=0,
+            mime_type="",
             started_at=None,
             completed_at=None,
             duration_ms=0,
@@ -1152,6 +1246,9 @@ async def queue_media_download_retry(download_id: int):
             speed_bps=0,
             stage="",
         )
+        if item is None and await crud.get_media_download(session, download_id):
+            raise DownloadRetryConflict("任务已在排队、运行或已被重试，请刷新后再操作")
+        return item
 
 
 def _source_chat_ref(value: str):
@@ -1163,93 +1260,20 @@ def _source_chat_ref(value: str):
         return value
 
 
-# Web 重试并发控制：持有 task 强引用防 GC，全局最多同时跑 N 个重试
-_MAX_CONCURRENT_RETRIES = 3
+# 重试与命令、表情任务使用同一套调度和状态转换，强引用保留到任务结束。
 _retry_tasks: set[asyncio.Task] = set()
-_retry_gate: asyncio.Semaphore | None = None
 
 
-def spawn_media_download_retry(download_id: int) -> None:
-    global _retry_gate
-    if _retry_gate is None:
-        _retry_gate = asyncio.Semaphore(_MAX_CONCURRENT_RETRIES)
-
-    async def run() -> None:
-        async with _retry_gate:
-            await retry_media_download(download_id)
-
-    task = asyncio.get_running_loop().create_task(run())
+def spawn_media_download_retry(download_id: int, attempt: int) -> None:
+    task = asyncio.create_task(retry_media_download(download_id, attempt))
     _retry_tasks.add(task)
     task.add_done_callback(_retry_tasks.discard)
 
 
-async def retry_media_download(download_id: int) -> None:
-    from bot.client import userbot
-    from bot.handlers.commands import DownloadProgress
-    from database import crud
-    from database.engine import async_session
+async def retry_media_download(download_id: int, attempt: int | None = None) -> None:
+    from bot.handlers.commands import _run_media_download
 
-    started_at = _now_cst()
-    async with async_session() as session:
-        item = await crud.get_media_download(session, download_id)
-        if not item:
-            return
-        await crud.update_media_download(
-            session,
-            download_id,
-            status="running",
-            started_at=started_at,
-            completed_at=None,
-            duration_ms=0,
-            error="",
-            downloaded_bytes=0,
-            total_bytes=0,
-            speed_bps=0,
-            stage="downloading",
-        )
-        source_type = item.source_type
-        source_url = item.source_url
-        source_chat = item.source_chat
-        source_message_id = item.source_message_id
-
-    # 无 Telegram 通知消息的进度对象：只负责把实时进度写入数据库
-    progress = DownloadProgress(None, "Web 重试下载")
-    progress.bind_record(download_id, stage="downloading")
-
-    local_path = ""
     try:
-        if source_type == "telegram_message_link":
-            local_path, reason, _ = await download_telegram_message_link(source_url, progress)
-            if not local_path:
-                raise RuntimeError(reason or "Telegram 消息链接未返回媒体文件")
-        elif source_type == "telegram_media":
-            chat_ref = _source_chat_ref(source_chat)
-            if chat_ref is None or not source_message_id:
-                raise RuntimeError("缺少 Telegram 来源会话或消息 ID")
-            msg = await userbot.client.get_messages(chat_ref, ids=source_message_id)
-            if not msg or not getattr(msg, "media", None):
-                raise RuntimeError("原消息不存在或不是媒体资源")
-            local_path = await download_telegram_media_message(msg, progress) or ""
-            if not local_path:
-                raise RuntimeError("Telegram 未返回文件路径")
-        elif source_type == "http_url":
-            download_dir = await get_download_dir()
-            local_path = await asyncio.to_thread(download_media_url, source_url, download_dir, progress) or ""
-            if not local_path:
-                raise RuntimeError("链接资源不是可下载的媒体资源")
-        else:
-            raise RuntimeError(f"不支持的资源来源: {source_type}")
-
-        file_size = _path_size(local_path)
-        mime_type = _path_mime(local_path)
-        await progress.reset("正在保存到下载目标", file_size, stage="uploading")
-        target = await finalize_download(local_path, progress)
-        await mark_media_download_completed(download_id, local_path, target, file_size=file_size, mime_type=mime_type)
-
-        logger.info(
-            "[Download] Retry completed id={} source={} size={} -> {}",
-            download_id, source_url or telegram_source_url(source_chat, source_message_id), file_size, target,
-        )
-    except Exception as e:
-        logger.warning("[Download] Retry failed id={}: {}", download_id, e)
-        await mark_media_download_failed(download_id, str(e))
+        await _run_media_download(download_id, attempt=attempt)
+    except Exception:
+        logger.exception("[Download] Unexpected retry error id={}", download_id)

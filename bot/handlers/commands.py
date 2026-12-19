@@ -6,16 +6,16 @@ in any chat prefixed with '.' to control the bot.
 from __future__ import annotations
 
 import asyncio
-import mimetypes
 import re
 import time
+from contextlib import AsyncExitStack, ExitStack
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
 
 from loguru import logger
 from telethon import events
 from telethon.tl.types import (
-    DocumentAttributeFilename,
+    DocumentAttributeFilename as DocumentAttributeFilename,
     MessageMediaDocument,
     MessageMediaPhoto,
 )
@@ -24,20 +24,26 @@ from bot.client import userbot
 from bot import group_cache
 from bot import scheduler as sched_service
 from bot.downloads import (
-    FinalizeResult,
-    create_media_download_record,
-    download_first_media_url,
+    FinalizeResult as FinalizeResult,
+    download_media_url,
     extract_message_urls,
     finalize_download,
+    finish_on_cancel,
     get_download_dir,
+    get_download_limiter,
     mark_media_download_completed,
     mark_media_download_failed,
     mark_media_download_running,
-    _clean_filename,
-    _dedup_local_target,
     _existing_file_matches,
+    _is_auto_named,
+    _message_media_filename,
     _message_media_size,
+    _source_chat_ref,
+    queue_media_downloads,
     parse_telegram_message_link,
+    partial_download_path,
+    reserve_download_path,
+    run_transfer_thread,
     telegram_source_url,
 )
 from config import settings
@@ -66,7 +72,7 @@ def _format_bytes(value: int | float | None) -> str:
 
 
 class DownloadProgress:
-    def __init__(self, event: events.NewMessage.Event, label: str, total: int | None = None) -> None:
+    def __init__(self, event: events.NewMessage.Event | None, label: str, total: int | None = None) -> None:
         self.event = event
         self.label = label
         self.total = total
@@ -80,38 +86,65 @@ class DownloadProgress:
         self.loop = asyncio.get_running_loop()
         # Web 端实时进度落库：与 Telegram 消息编辑独立节流
         self.download_id: int | None = None
+        self.attempt = 0
         self.stage = "downloading"
         self.last_db_write_at = 0.0
         self.db_task: asyncio.Task | None = None
+        self.db_timer: asyncio.TimerHandle | None = None
+        self.pending_write = None
+        self.sample_time = self.started_at
+        self.sample_bytes = 0
+        self.speed = 0.0
+        self.parent: DownloadProgress | None = None
+        self.files: list[DownloadProgress] = []
+        self.done = False
 
-    def bind_record(self, download_id: int | None, stage: str = "downloading") -> None:
+    def bind_record(self, download_id: int | None, stage: str = "downloading", attempt: int = 0) -> None:
         """Attach a media_downloads row so progress is mirrored to the web console."""
         self.download_id = download_id
+        self.attempt = attempt
         self.stage = stage
         self.last_db_write_at = 0.0
+        self.started_at = self.sample_time = time.monotonic()
 
     def _speed(self) -> float:
-        elapsed = max(time.monotonic() - self.started_at, 0.001)
-        return self.current / elapsed
+        now = time.monotonic()
+        elapsed = now - self.sample_time
+        if elapsed >= 0.5:
+            self.speed = max(0, self.current - self.sample_bytes) / elapsed
+            self.sample_time = now
+            self.sample_bytes = self.current
+        return self.speed
 
     def _request_db_write(self, force: bool = False) -> None:
-        if not self.download_id:
+        if not self.download_id or self.done:
             return
         now = time.monotonic()
-        if not force and now - self.last_db_write_at < PROGRESS_DB_WRITE_INTERVAL:
+        delay = self.last_db_write_at + PROGRESS_DB_WRITE_INTERVAL - now
+        if not force and delay > 0:
+            if not self.db_timer:
+                self.db_timer = self.loop.call_later(delay, self._request_db_write, True)
             return
-        if self.db_task and not self.db_task.done():
-            return
+        if self.db_timer:
+            self.db_timer.cancel()
+            self.db_timer = None
         self.last_db_write_at = now
-        self.db_task = self.loop.create_task(
-            self._write_progress(self.download_id, self.current, self.total or 0, int(self._speed()), self.stage)
+        self.pending_write = (
+            self.download_id, self.current, self.total or 0, int(self._speed()), self.stage, self.attempt,
         )
+        if not self.db_task or self.db_task.done():
+            self.db_task = self.loop.create_task(self._flush_progress())
+
+    async def _flush_progress(self) -> None:
+        while self.pending_write:
+            values, self.pending_write = self.pending_write, None
+            await self._write_progress(*values)
 
     @staticmethod
-    async def _write_progress(download_id: int, downloaded: int, total: int, speed: int, stage: str) -> None:
+    async def _write_progress(download_id: int, downloaded: int, total: int, speed: int, stage: str, attempt: int) -> None:
         try:
             async with async_session() as session:
-                await crud.update_media_download_progress(session, download_id, downloaded, total, speed, stage)
+                await crud.update_media_download_progress(session, download_id, downloaded, total, speed, stage, attempt)
         except Exception as e:
             logger.debug("[Download] Failed to persist progress id={}: {}", download_id, e)
 
@@ -131,33 +164,46 @@ class DownloadProgress:
         self.loop.call_soon_threadsafe(self._schedule_reset, label, total)
 
     def _schedule_update(self, current: int, total: int | None) -> None:
+        if self.done:
+            return
         self.current = current
         if total:
             self.total = int(total)
         self._request_update()
 
     def _schedule_reset(self, label: str | None, total: int | None) -> None:
-        self.loop.create_task(self.reset(label, total))
+        self._reset(label, total)
+        self._request_update()
 
     async def add(self, delta: int) -> None:
         self.current += int(delta or 0)
         self._request_update()
 
-    async def reset(self, label: str | None = None, total: int | None = None, stage: str | None = None) -> None:
+    def _reset(self, label: str | None, total: int | None, stage: str | None = None) -> None:
         if label:
             self.label = label
         if stage:
             self.stage = stage
         self.total = total
         self.current = 0
-        self.started_at = time.monotonic()
-        self.last_update_at = 0.0
+        self.started_at = self.sample_time = time.monotonic()
+        self.sample_bytes = 0
+        self.speed = 0.0
         self.last_text = ""
         self._request_db_write(force=True)
+
+    async def reset(self, label: str | None = None, total: int | None = None, stage: str | None = None) -> None:
+        self._reset(label, total, stage)
+        if self.parent:
+            self.parent._request_update()
         await self.update(force=True)
 
     def _request_update(self) -> None:
         self._request_db_write()
+        if self.parent:
+            self.parent._request_update()
+        if self.event is None or self.done:
+            return
         now = time.monotonic()
         if now < self.flood_wait_until:
             return
@@ -185,9 +231,7 @@ class DownloadProgress:
             if self.last_update_at and now - self.last_update_at < min_interval:
                 return
 
-            elapsed = max(now - self.started_at, 0.001)
-            speed = self.current / elapsed
-            text = self._render(speed)
+            text = self._render(self._speed())
             if text == self.last_text:
                 return
             try:
@@ -202,10 +246,14 @@ class DownloadProgress:
                     return
                 logger.debug("[Download] Failed to update progress: {}", e)
 
-    async def finish(self) -> None:
-        if self.total:
-            self.current = max(self.current, self.total)
-        await self.update(force=True)
+    async def close(self) -> None:
+        self.done = True
+        if self.db_timer:
+            self.db_timer.cancel()
+        if self.db_task:
+            await self.db_task
+        if self.pending_update:
+            await self.pending_update
 
     @staticmethod
     def _flood_wait_seconds(error: Exception) -> int | None:
@@ -218,6 +266,18 @@ class DownloadProgress:
         return None
 
     def _render(self, speed: float) -> str:
+        if self.files:
+            if len(self.files) == 1 and not self.files[0].done:
+                file = self.files[0]
+                return file._render(file._speed())
+            completed = sum(file.done for file in self.files)
+            lines = [f"已处理 {completed}/{len(self.files)} 个资源"]
+            for index, file in enumerate(self.files, 1):
+                if file.download_id and not file.done:
+                    stage = "上传" if file.stage == "uploading" else "下载"
+                    size = f"{_format_bytes(file.current)} / {_format_bytes(file.total)}"
+                    lines.append(f"#{index} {stage} {size} · {_format_bytes(file._speed())}/s")
+            return "\n".join(lines)
         if self.total:
             percent = min(self.current / self.total * 100, 100)
             return (
@@ -266,31 +326,13 @@ async def _do_delete(event, chat_id: int, msg_id: int, delay: int) -> None:
         logger.warning("[CmdDel] Failed to delete cmd msg {} in {}: {}", msg_id, chat_id, e)
 
 
-def _message_media_filename(message) -> str:
-    media = getattr(message, "media", None)
-    document = getattr(media, "document", None)
-    if document:
-        for attr in getattr(document, "attributes", None) or []:
-            if isinstance(attr, DocumentAttributeFilename) and attr.file_name:
-                return _clean_filename(attr.file_name)
-
-        mime_type = getattr(document, "mime_type", "") or ""
-        ext = mimetypes.guess_extension(mime_type) or ".bin"
-        return f"telegram_{message.chat_id}_{message.id}{ext}"
-
-    if getattr(media, "photo", None):
-        return f"telegram_{message.chat_id}_{message.id}.jpg"
-
-    return f"telegram_{message.chat_id}_{message.id}.bin"
-
-
 def _parallel_target_file_path(download_dir: Path, message) -> Path:
     return download_dir / _message_media_filename(message)
 
 
 def _normalize_part_size(value: int) -> int:
     part_size = max(32 * 1024, min(value, 512 * 1024))
-    return (part_size // 1024) * 1024
+    return (part_size // 4096) * 4096
 
 
 async def _write_chunk(path: Path, offset: int, data: bytes) -> None:
@@ -299,7 +341,7 @@ async def _write_chunk(path: Path, offset: int, data: bytes) -> None:
             f.seek(offset)
             f.write(data)
 
-    await asyncio.to_thread(write)
+    await run_transfer_thread(write)
 
 
 async def _download_media_parallel(
@@ -310,6 +352,8 @@ async def _download_media_parallel(
 ) -> str | None:
     media = getattr(message, "media", None)
     if not isinstance(media, (MessageMediaDocument, MessageMediaPhoto)):
+        return None
+    if getattr(getattr(media, "photo", None), "video_sizes", None):
         return None
 
     file_size = _message_media_size(message)
@@ -332,43 +376,38 @@ async def _download_media_parallel(
         with target_path.open("wb") as f:
             f.truncate(file_size)
 
-    await asyncio.to_thread(allocate)
+    await run_transfer_thread(allocate)
 
-    offsets = list(range(0, file_size, request_size))
-    queue: asyncio.Queue[int] = asyncio.Queue()
-    for offset in offsets:
-        queue.put_nowait(offset)
+    # 所有 worker 在同一事件循环中取下一个偏移量，无需为大文件预建整条队列。
+    parts = range(0, file_size, request_size)
+    offsets = iter(parts)
 
-    async def worker(worker_id: int) -> None:
-        while True:
+    async def worker() -> None:
+        for offset in offsets:
+            expected = min(request_size, file_size - offset)
+            stream = userbot.client.iter_download(
+                media, offset=offset, limit=1, request_size=request_size, chunk_size=request_size,
+            )
             try:
-                offset = queue.get_nowait()
-            except asyncio.QueueEmpty:
-                return
-
-            limit = min(request_size, file_size - offset)
-            chunks = []
-            try:
-                async for chunk in userbot.client.iter_download(
-                    media,
-                    offset=offset,
-                    limit=1,
-                    request_size=request_size,
-                    chunk_size=request_size,
-                ):
-                    chunks.append(chunk)
-                data = b"".join(chunks)
-                if len(data) != limit:
-                    raise RuntimeError(f"chunk size mismatch at {offset}: expected {limit}, got {len(data)}")
-                await _write_chunk(target_path, offset, data)
-                if progress:
-                    await progress.add(len(data))
+                data = b"".join([chunk async for chunk in stream])
             finally:
-                queue.task_done()
+                # limit=1 在整块结束时不会触发 Telethon 的 EOF 清理。
+                close = getattr(stream, "close", None) or getattr(stream, "aclose", None)
+                if close:
+                    await close()
+            if len(data) != expected:
+                raise RuntimeError(f"chunk size mismatch at {offset}: expected {expected}, got {len(data)}")
+            await _write_chunk(target_path, offset, data)
+            if progress:
+                await progress.add(len(data))
 
-    workers = [asyncio.create_task(worker(idx)) for idx in range(min(threads, len(offsets)))]
+    workers = [asyncio.create_task(worker()) for _ in range(min(threads, len(parts)))]
     try:
         await asyncio.gather(*workers)
+    except asyncio.CancelledError:
+        await asyncio.gather(*workers, return_exceptions=True)
+        target_path.unlink(missing_ok=True)
+        raise
     except Exception:
         for task in workers:
             task.cancel()
@@ -387,30 +426,38 @@ async def _download_telegram_media(
     message,
     download_dir: Path,
     progress: DownloadProgress | None = None,
+    files: AsyncExitStack | None = None,
 ) -> str | None:
     expected_size = _message_media_size(message)
     filename = _message_media_filename(message)
-    target_path = download_dir / filename
-    # 自动命名(telegram_chat_msg)跨消息唯一，同名即旧数据可覆盖续传；原始文件名冲突则换编号名
-    if not filename.startswith(f"telegram_{getattr(message, 'chat_id', '')}_{getattr(message, 'id', '')}"):
-        target_path = _dedup_local_target(target_path, expected_size)
-    if _existing_file_matches(target_path, expected_size):
-        logger.info("[Download] Local Telegram media exists, skip download: {}", target_path)
-        return str(target_path)
+    with ExitStack() as local:
+        target = (files or local).enter_context(reserve_download_path(
+            download_dir / filename, expected_size, auto_named=_is_auto_named(filename, message),
+        ))
+        if _existing_file_matches(target, expected_size):
+            logger.info("[Download] Local Telegram media exists, skip download: {}", target)
+            return str(target)
 
-    try:
-        file_path = await _download_media_parallel(message, download_dir, progress, target_path=target_path)
-        if file_path:
-            return file_path
-    except Exception as e:
-        logger.warning("[Download] Parallel download failed msg={}: {}, falling back", message.id, e)
+        with partial_download_path(download_dir) as temp:
+            try:
+                file_path = await _download_media_parallel(message, download_dir, progress, target_path=temp)
+            except Exception as e:
+                logger.warning("[Download] Parallel download failed msg={}: {}, falling back", message.id, e)
+                file_path = None
 
-    if progress:
-        await progress.reset("正在下载 Telegram 媒体资源（兼容模式）", expected_size)
-    return await message.download_media(
-        file=str(target_path),
-        progress_callback=progress.telethon_callback if progress else None,
-    )
+            if not file_path:
+                if progress:
+                    await progress.reset("正在下载 Telegram 媒体资源（兼容模式）", expected_size)
+                file_path = await message.download_media(
+                    file=str(temp),
+                    progress_callback=progress.telethon_callback if progress else None,
+                )
+            if not file_path or Path(file_path) != temp:
+                return file_path
+            if not _existing_file_matches(temp, expected_size):
+                raise ValueError(f"Telegram 下载不完整，预期 {expected_size} 字节，实际 {temp.stat().st_size} 字节")
+            temp.replace(target)
+            return str(target)
 
 
 def _is_downloadable_telegram_media(message) -> bool:
@@ -445,73 +492,120 @@ async def _media_group_messages(message) -> list:
     return messages
 
 
-async def _finish_media_file(
-    file_path: str,
+async def _download_source(record, message, download_dir: Path, progress: DownloadProgress, files: AsyncExitStack) -> str:
+    if record.source_type == "http_url":
+        path = await run_transfer_thread(download_media_url, record.source_url, download_dir, progress, files)
+        if not path:
+            raise ValueError("链接资源不是可下载的媒体资源")
+        return path
+
+    if message is None:
+        if record.source_type == "telegram_message_link":
+            source = parse_telegram_message_link(record.source_url)
+            if not source:
+                raise ValueError("不是 Telegram 消息链接")
+            chat, msg_id = source
+        elif record.source_type == "telegram_media":
+            chat, msg_id = _source_chat_ref(record.source_chat), record.source_message_id
+            if chat is None or not msg_id:
+                raise ValueError("缺少 Telegram 来源会话或消息 ID")
+        else:
+            raise ValueError(f"不支持的资源来源: {record.source_type}")
+        message = await userbot.client.get_messages(chat, ids=msg_id)
+        if not message or not _is_downloadable_telegram_media(message):
+            raise ValueError("原消息不存在或不是媒体资源")
+    path = await _download_telegram_media(message, download_dir, progress, files)
+    if not path:
+        raise RuntimeError("Telegram 未返回文件路径")
+    return path
+
+
+async def _run_media_download(
+    download_id: int,
+    *,
+    attempt: int | None = None,
+    message=None,
+    download_dir: Path | None = None,
     progress: DownloadProgress | None = None,
-    download_id: int | None = None,
-    source_url: str | None = None,
 ) -> tuple[str | None, str]:
-    if progress:
-        await progress.finish()
-    file_size = _path_size(file_path)
-    mime_type = _path_mime(file_path)
-    if progress:
-        await progress.reset("正在保存到下载目标", file_size, stage="uploading")
-    try:
-        target = await finalize_download(file_path, progress)
-    except Exception as e:
-        logger.warning("[Download] Finalize failed for {}: {}", file_path, e)
-        if download_id:
-            await mark_media_download_failed(download_id, str(e))
-        return None, f"下载完成，但保存到目标失败: `{e}`\n本地文件: `{_display_path(file_path)}`"
+    """每个文件从排队到保存完毕只占用一个名额，所有入口共用。"""
+    progress = progress or DownloadProgress(None, "Web 重试下载")
+    file_path = None
+    async with AsyncExitStack() as stack:
+        try:
+            limiter = await get_download_limiter()
+            await stack.enter_async_context(limiter.slot())
+            record = await finish_on_cancel(mark_media_download_running(download_id, attempt))
+            if record is None:
+                return None, "任务已被处理"
+            attempt = record.retry_count
+            progress.bind_record(record.id, attempt=attempt)
+            try:
+                download_dir = download_dir or await get_download_dir()
+                file_path = await _download_source(record, message, download_dir, progress, stack)
+                file_size = Path(file_path).stat().st_size
+                target = await finalize_download(file_path, progress)
+            finally:
+                await finish_on_cancel(progress.close())
+            await finish_on_cancel(mark_media_download_completed(
+                record.id, file_path, target, file_size=file_size, attempt=attempt,
+            ))
+            return target, ""
+        except asyncio.CancelledError:
+            await mark_media_download_failed(download_id, "任务已取消，请重试", attempt)
+            raise
+        except Exception as e:
+            await mark_media_download_failed(download_id, str(e), attempt)
+            logger.warning("[Download] Failed id={}: {}", download_id, e)
+            if file_path and Path(file_path).exists():
+                return None, f"下载完成，但保存到目标失败: `{e}`\n本地文件: `{_display_path(file_path)}`"
+            return None, f"下载失败: `{e}`"
 
-    if download_id:
-        await mark_media_download_completed(
-            download_id,
-            file_path,
-            target,
-            file_size=file_size,
-            mime_type=mime_type,
-            source_url=source_url,
-        )
-    return target, ""
 
-
-async def _download_and_finish_telegram_message(
-    message,
+async def _download_batch(
+    sources: list[dict],
     download_dir: Path,
-    trigger_type: str,
-    progress: DownloadProgress | None = None,
-    source_url: str | None = None,
-    record=None,
-) -> tuple[str | None, str]:
-    source_chat = str(getattr(message, "chat_id", ""))
-    msg_id = int(getattr(message, "id", 0) or 0)
-    if record is None:
-        record = await create_media_download_record(
-            source_type="telegram_media",
-            trigger_type=trigger_type,
-            source_url=source_url or telegram_source_url(source_chat, msg_id),
-            source_chat=source_chat,
-            source_message_id=msg_id,
-        )
-    else:
-        await mark_media_download_running(record.id)
-    if progress:
-        progress.bind_record(record.id, stage="downloading")
+    progress: DownloadProgress | None,
+    messages: list | None = None,
+) -> tuple[list[str], list[str]]:
+    # 取消可能发生在数据库已提交、协程还没拿到记录 ID 的间隙。
+    enqueue = asyncio.create_task(queue_media_downloads(sources))
+    tasks = []
     try:
-        file_path = await _download_telegram_media(message, download_dir, progress)
-    except Exception as e:
-        await mark_media_download_failed(record.id, str(e))
-        logger.warning("[Download] Failed to download Telegram media chat={} msg={}: {}", source_chat, msg_id, e)
-        return None, f"下载失败: `{e}`"
-
-    if not file_path:
-        error = "Telegram 未返回文件路径"
-        await mark_media_download_failed(record.id, error)
-        return None, f"下载失败: `{error}`"
-
-    return await _finish_media_file(file_path, progress, record.id, source_url)
+        records = await asyncio.shield(enqueue)
+        label = "正在下载 Telegram 媒体资源" if messages is not None else "正在下载链接媒体资源"
+        for index, record in enumerate(records):
+            file = DownloadProgress(None, label, record.total_bytes or None)
+            file.parent = progress
+            if progress:
+                progress.files.append(file)
+            tasks.append(asyncio.create_task(_run_media_download(
+                record.id,
+                attempt=record.retry_count,
+                message=messages[index] if messages is not None else None,
+                download_dir=download_dir,
+                progress=file,
+            )))
+        results = await asyncio.gather(*tasks)
+    except asyncio.CancelledError:
+        # gather 已向子任务发出取消请求，再次 cancel 会中断它们写入失败状态。
+        await asyncio.gather(*tasks, return_exceptions=True)
+        records = await enqueue
+        async with async_session() as session:
+            await crud.cancel_queued_downloads(session, [record.id for record in records])
+        raise
+    except Exception:
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        raise
+    finally:
+        if progress:
+            if progress.pending_update:
+                await progress.pending_update
+            progress.files = []
+    return [target for target, _ in results if target], [error for _, error in results if error]
 
 
 async def _download_and_finish_telegram_messages(
@@ -520,122 +614,20 @@ async def _download_and_finish_telegram_messages(
     trigger_type: str,
     progress: DownloadProgress | None = None,
 ) -> tuple[list[str], list[str]]:
-    targets = []
-    errors = []
-    total = len(messages)
-    # 预建全部下载记录（排队中），Web 端可立即看到待下载队列
-    records = []
+    sources = []
     for message in messages:
-        source_chat = str(getattr(message, "chat_id", ""))
+        chat = str(getattr(message, "chat_id", ""))
         msg_id = int(getattr(message, "id", 0) or 0)
-        records.append(await create_media_download_record(
+        sources.append(dict(
             source_type="telegram_media",
             trigger_type=trigger_type,
-            source_url=telegram_source_url(source_chat, msg_id),
-            source_chat=source_chat,
+            source_url=telegram_source_url(chat, msg_id),
+            source_chat=chat,
             source_message_id=msg_id,
-            status="queued",
+            file_name=_message_media_filename(message),
+            total_bytes=_message_media_size(message) or 0,
         ))
-
-    # 流水线（深度 1）：下载第 N+1 个文件的同时上传第 N 个，
-    # 多文件总时长趋近 max(下载总耗时, 上传总耗时) 而非两者之和
-    upload_task: asyncio.Task | None = None
-
-    async def flush_upload() -> None:
-        nonlocal upload_task
-        if upload_task is None:
-            return
-        target, error = await upload_task
-        upload_task = None
-        if target:
-            targets.append(target)
-        if error:
-            errors.append(error)
-
-    for idx, (message, record) in enumerate(zip(messages, records), 1):
-        if progress:
-            await progress.reset(f"正在下载 Telegram 媒体资源 ({idx}/{total})", _message_media_size(message))
-            progress.bind_record(record.id, stage="downloading")
-        await mark_media_download_running(record.id)
-        try:
-            file_path = await _download_telegram_media(message, download_dir, progress)
-        except Exception as e:
-            await mark_media_download_failed(record.id, str(e))
-            logger.warning("[Download] Failed to download Telegram media msg={}: {}", getattr(message, "id", 0), e)
-            errors.append(f"下载失败: `{e}`")
-            continue
-        if not file_path:
-            error = "Telegram 未返回文件路径"
-            await mark_media_download_failed(record.id, error)
-            errors.append(f"下载失败: `{error}`")
-            continue
-
-        await flush_upload()
-        # 上传进度写入各自的下载记录，不占用 Telegram 消息进度条
-        upload_progress = DownloadProgress(None, f"正在保存到下载目标 ({idx}/{total})")
-        upload_progress.bind_record(record.id, stage="uploading")
-        upload_task = asyncio.create_task(
-            _finish_media_file(file_path, upload_progress, record.id, None)
-        )
-
-    await flush_upload()
-    return targets, errors
-
-
-async def _download_telegram_message_media(
-    chat,
-    msg_id: int,
-    download_dir: Path,
-    progress: DownloadProgress | None = None,
-) -> tuple[str | None, str]:
-    try:
-        msg = await userbot.client.get_messages(chat, ids=msg_id)
-    except Exception as e:
-        logger.warning("[Download] Failed to fetch Telegram link chat={} msg={}: {}", chat, msg_id, e)
-        return None, f"无法读取消息链接: {e}"
-
-    if not msg:
-        return None, "消息链接对应的消息不存在或当前账号无权访问"
-    if not getattr(msg, "media", None):
-        return None, "消息链接对应的消息不是媒体资源"
-
-    try:
-        file_path = await _download_telegram_media(msg, download_dir, progress)
-    except Exception as e:
-        logger.warning("[Download] Failed to download Telegram linked media chat={} msg={}: {}", chat, msg_id, e)
-        return None, f"消息链接媒体下载失败: {e}"
-
-    if not file_path:
-        return None, "消息链接媒体下载失败: Telegram 未返回文件路径"
-
-    logger.info("[Download] Saved linked Telegram media chat={} msg={} -> {}", chat, msg_id, file_path)
-    return file_path, ""
-
-
-async def _download_first_telegram_message_link(
-    urls: list[str],
-    download_dir: Path,
-    progress: DownloadProgress | None = None,
-) -> tuple[str | None, str, str]:
-    last_reason = ""
-    checked_count = 0
-    for url in urls:
-        target = parse_telegram_message_link(url)
-        if not target:
-            continue
-
-        checked_count += 1
-        chat, msg_id = target
-        if progress:
-            await progress.reset("正在下载 Telegram 消息链接媒体")
-        file_path, reason = await _download_telegram_message_media(chat, msg_id, download_dir, progress)
-        if file_path:
-            return file_path, "", url
-        last_reason = reason
-
-    if checked_count:
-        return None, last_reason or "未找到可下载的 Telegram 消息媒体", ""
-    return None, "", ""
+    return await _download_batch(sources, download_dir, progress, messages)
 
 
 _DURATION_RE = re.compile(
@@ -667,37 +659,6 @@ def _display_path(path: str) -> str:
 def _download_success_text(target: str) -> str:
     action = "文件已存在，上传完成" if getattr(target, "existed", False) else "下载完成"
     return f"{action}: `{_display_path(target)}`"
-
-
-def _path_size(path: str | Path | None) -> int:
-    if not path:
-        return 0
-    try:
-        return Path(path).stat().st_size
-    except OSError:
-        return 0
-
-
-def _path_mime(path: str | Path | None) -> str:
-    if not path:
-        return ""
-    guessed, _ = mimetypes.guess_type(str(path))
-    return guessed or ""
-
-
-async def _finish_download(
-    event,
-    file_path: str,
-    progress: DownloadProgress | None = None,
-    download_id: int | None = None,
-    source_url: str | None = None,
-) -> None:
-    if not progress:
-        await event.edit("正在保存到下载目标...")
-    target, error = await _finish_media_file(file_path, progress, download_id, source_url)
-    if error:
-        return await _reply(event, error)
-    await _reply(event, _download_success_text(target))
 
 
 async def _reply_download_summary(event, targets: list[str], errors: list[str]) -> None:
@@ -812,9 +773,9 @@ def register_command_handlers() -> None:
         if has_telegram_message_link:
             progress = DownloadProgress(event, "正在下载 Telegram 消息链接媒体")
             await progress.start()
-            targets = []
             errors = []
             seen_media = set()
+            unique_messages = []
             telegram_links = [url for url in urls if parse_telegram_message_link(url)]
             for idx, url in enumerate(telegram_links, 1):
                 target = parse_telegram_message_link(url)
@@ -832,7 +793,6 @@ def register_command_handlers() -> None:
                     errors.append("消息链接对应的消息不是媒体资源")
                     continue
                 group_messages = await _media_group_messages(linked_msg)
-                unique_messages = []
                 for item in group_messages:
                     media_key = (
                         str(getattr(item, "chat_id", chat)),
@@ -842,18 +802,16 @@ def register_command_handlers() -> None:
                         continue
                     seen_media.add(media_key)
                     unique_messages.append(item)
-                if not unique_messages:
-                    continue
-                group_targets, group_errors = await _download_and_finish_telegram_messages(
+            if unique_messages:
+                targets, group_errors = await _download_and_finish_telegram_messages(
                     unique_messages,
                     download_dir,
                     "command",
                     progress,
                 )
-                targets.extend(group_targets)
                 errors.extend(group_errors)
-            if targets:
-                return await _reply_download_summary(event, targets, errors)
+                if targets:
+                    return await _reply_download_summary(event, targets, errors)
             telegram_link_reason = errors[0] if errors else "未找到可下载的 Telegram 消息媒体"
         else:
             telegram_link_reason = ""
@@ -884,37 +842,17 @@ def register_command_handlers() -> None:
 
         progress = DownloadProgress(event, "正在下载链接媒体资源")
         await progress.start()
-        targets = []
-        errors = []
-        for idx, url in enumerate(http_urls, 1):
-            if progress:
-                await progress.reset(f"正在下载链接媒体资源 ({idx}/{len(http_urls)})")
-            record = await create_media_download_record(
+        sources = [
+            dict(
                 source_type="http_url",
                 trigger_type="command",
                 source_url=url,
                 source_chat=str(event.chat_id),
                 source_message_id=reply.id,
             )
-            if progress:
-                progress.bind_record(record.id, stage="downloading")
-            try:
-                file_path, reason, source_url = await asyncio.to_thread(download_first_media_url, [url], download_dir, progress)
-            except Exception as e:
-                logger.exception("[Download] Failed to download linked media chat={} msg={}", event.chat_id, reply.id)
-                await mark_media_download_failed(record.id, str(e))
-                errors.append(f"链接下载失败: `{e}`")
-                continue
-
-            if not file_path:
-                await mark_media_download_failed(record.id, telegram_link_reason or reason)
-                errors.append(telegram_link_reason or reason)
-                continue
-            target, error = await _finish_media_file(file_path, progress, record.id, source_url)
-            if target:
-                targets.append(target)
-            if error:
-                errors.append(error)
+            for url in http_urls
+        ]
+        targets, errors = await _download_batch(sources, download_dir, progress)
         await _reply_download_summary(event, targets, errors)
 
     # ── Rules ────────────────────────────────────────────────

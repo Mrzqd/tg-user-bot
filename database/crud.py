@@ -1,10 +1,11 @@
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Sequence
 
-from sqlalchemy import func, select, update, delete
+from sqlalchemy import case, func, select, true, update, delete
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import Bundle, aliased, with_expression
 
 from database.models import AppSetting, MonitoredGroup, KeywordRule, ScheduledMessage, MessageLog, MediaDownload, _now_cst
 
@@ -246,6 +247,33 @@ async def delete_message_logs_before(session: AsyncSession, cutoff: datetime) ->
 
 # ──────────────────────── MediaDownload ────────────────────────
 
+def _live_speed(model=MediaDownload):
+    # 传输停顿时进度回调也会停止，不能一直显示上一次采样的速度。
+    cutoff = _now_cst() - timedelta(seconds=10)
+    return case(
+        ((model.status == "running") & (model.updated_at >= cutoff), model.speed_bps),
+        else_=0,
+    )
+
+
+async def create_queued_downloads(session: AsyncSession, sources: Sequence[dict]) -> list[MediaDownload]:
+    """Publish a whole album or URL batch in one transaction."""
+    items = [MediaDownload(**source, status="queued") for source in sources]
+    session.add_all(items)
+    await session.commit()
+    return items
+
+
+async def cancel_queued_downloads(session: AsyncSession, ids: Sequence[int]) -> None:
+    """只清理当前批次尚未启动的首次下载，后续重试有独立的生命周期。"""
+    await session.execute(
+        update(MediaDownload)
+        .where(MediaDownload.id.in_(ids), MediaDownload.status == "queued", MediaDownload.retry_count == 0)
+        .values(status="failed", error="任务已取消，请重试", completed_at=_now_cst())
+    )
+    await session.commit()
+
+
 async def create_media_download(
     session: AsyncSession,
     source_type: str,
@@ -253,7 +281,7 @@ async def create_media_download(
     source_url: str = "",
     source_chat: str = "",
     source_message_id: int = 0,
-    status: str = "pending",
+    status: str = "queued",
 ) -> MediaDownload:
     item = MediaDownload(
         source_type=source_type,
@@ -262,6 +290,8 @@ async def create_media_download(
         source_chat=source_chat,
         source_message_id=source_message_id,
         status=status,
+        started_at=_now_cst() if status == "running" else None,
+        stage="downloading" if status == "running" else "",
     )
     session.add(item)
     await session.commit()
@@ -274,15 +304,23 @@ async def get_media_download(session: AsyncSession, download_id: int) -> MediaDo
     return result.scalar_one_or_none()
 
 
+def _download_page(status: str | None, limit: int, offset: int):
+    stmt = select(MediaDownload).order_by(MediaDownload.id.desc()).limit(limit).offset(offset)
+    if status in {"downloading", "uploading"}:
+        uploading = MediaDownload.stage == "uploading"
+        stmt = stmt.where(MediaDownload.status == "running", uploading if status == "uploading" else ~uploading)
+    elif status:
+        stmt = stmt.where(MediaDownload.status == status)
+    return stmt
+
+
 async def get_media_downloads(
     session: AsyncSession,
     status: str | None = None,
     limit: int = 50,
     offset: int = 0,
 ) -> Sequence[MediaDownload]:
-    stmt = select(MediaDownload).order_by(MediaDownload.id.desc()).limit(limit).offset(offset)
-    if status:
-        stmt = stmt.where(MediaDownload.status == status)
+    stmt = _download_page(status, limit, offset).options(with_expression(MediaDownload.speed_bps, _live_speed()))
     result = await session.execute(stmt)
     return result.scalars().all()
 
@@ -304,6 +342,30 @@ async def update_media_download(
     return item
 
 
+async def transition_media_download(
+    session: AsyncSession,
+    download_id: int,
+    from_statuses: Sequence[str],
+    *,
+    attempt: int | None = None,
+    **values,
+) -> MediaDownload | None:
+    """只有成功切换状态的调用者才能继续执行该次任务。"""
+    stmt = update(MediaDownload).where(
+        MediaDownload.id == download_id, MediaDownload.status.in_(from_statuses)
+    )
+    if attempt is not None:
+        stmt = stmt.where(MediaDownload.retry_count == attempt)
+    result = await session.execute(
+        stmt.values(**values, updated_at=_now_cst()).execution_options(synchronize_session=False)
+    )
+    item = None
+    if result.rowcount:
+        item = await session.get(MediaDownload, download_id, populate_existing=True)
+    await session.commit()
+    return item
+
+
 async def update_media_download_progress(
     session: AsyncSession,
     download_id: int,
@@ -311,12 +373,16 @@ async def update_media_download_progress(
     total_bytes: int,
     speed_bps: int,
     stage: str,
+    attempt: int | None = None,
 ) -> None:
     """High-frequency live progress write; only touches rows still running."""
+    stmt = update(MediaDownload).where(MediaDownload.id == download_id, MediaDownload.status == "running")
+    if attempt is not None:
+        stmt = stmt.where(MediaDownload.retry_count == attempt)
+    if stage == "downloading":
+        stmt = stmt.where(MediaDownload.stage != "uploading")
     await session.execute(
-        update(MediaDownload)
-        .where(MediaDownload.id == download_id, MediaDownload.status == "running")
-        .values(
+        stmt.values(
             downloaded_bytes=downloaded_bytes,
             total_bytes=total_bytes,
             speed_bps=speed_bps,
@@ -327,22 +393,57 @@ async def update_media_download_progress(
     await session.commit()
 
 
+def _download_stats_query():
+    status = MediaDownload.status
+    uploading = (status == "running") & (MediaDownload.stage == "uploading")
+    speed = _live_speed()
+    return select(
+        func.count().label("total"),
+        *(func.count(case((status == value, 1))).label(value) for value in ("queued", "running", "completed", "failed")),
+        func.count(case((uploading, 1))).label("uploading"),
+        func.coalesce(func.sum(case((status == "completed", MediaDownload.file_size), else_=0)), 0).label("completed_bytes"),
+        func.coalesce(func.sum(speed), 0).label("total_speed_bps"),
+        func.coalesce(func.sum(case((uploading, speed), else_=0)), 0).label("upload_speed_bps"),
+    )
+
+
+def _download_stats(row) -> dict:
+    return {
+        "counts": {name: getattr(row, name) for name in ("queued", "running", "completed", "failed")},
+        "total": row.total,
+        "completed_bytes": row.completed_bytes,
+        "downloading": row.running - row.uploading,
+        "uploading": row.uploading,
+        "download_speed_bps": int(row.total_speed_bps - row.upload_speed_bps),
+        "upload_speed_bps": int(row.upload_speed_bps),
+        "total_speed_bps": int(row.total_speed_bps),
+    }
+
+
 async def get_media_download_stats(session: AsyncSession) -> dict:
-    result = await session.execute(
-        select(MediaDownload.status, func.count(MediaDownload.id)).group_by(MediaDownload.status)
+    result = await session.execute(_download_stats_query())
+    return _download_stats(result.one())
+
+
+async def get_media_download_overview(session: AsyncSession, status: str | None, limit: int, offset: int):
+    """列表与全局统计读取同一个快照，筛选后列表为空时也返回统计。"""
+    stats = _download_stats_query().subquery()
+    page = aliased(MediaDownload, _download_page(status, limit, offset).subquery())
+    stmt = (
+        select(page, Bundle("stats", *stats.c))
+        .select_from(stats).outerjoin(page, true())
+        .options(with_expression(page.speed_bps, _live_speed(page)))
+        .order_by(page.id.desc())
     )
-    counts = {status: int(count) for status, count in result.all()}
-    speed_result = await session.execute(
-        select(func.coalesce(func.sum(MediaDownload.speed_bps), 0)).where(MediaDownload.status == "running")
-    )
-    return {"counts": counts, "total_speed_bps": int(speed_result.scalar() or 0)}
+    rows = (await session.execute(stmt)).all()
+    return [item for item, _ in rows if item is not None], _download_stats(rows[0].stats)
 
 
 async def fail_stale_media_downloads(session: AsyncSession, error: str) -> int:
     """Mark queued/running rows left over from a previous process run as failed."""
     result = await session.execute(
         update(MediaDownload)
-        .where(MediaDownload.status.in_(["queued", "running"]))
+        .where(MediaDownload.status.in_(["pending", "queued", "running"]))
         .values(status="failed", error=error, speed_bps=0, stage="", completed_at=_now_cst(), updated_at=_now_cst())
     )
     await session.commit()

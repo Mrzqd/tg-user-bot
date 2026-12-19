@@ -93,6 +93,7 @@ Web 控制台使用 `.env` 中的 `WEB_USERNAME` / `WEB_PASSWORD` 登录；未�
 - **Rules** - 关键词自动回复规则管理
 - **Schedules** - 定时消息管理（Cron 周期 / 一次性）
 - **Logs** - 监控消息日志查询
+- **媒体资源** - 查看下载与上传进度、排队任务、已完成文件大小和失败原因，按状态筛选或重试
 
 前端开发模式：
 ```bash
@@ -118,15 +119,23 @@ cd web && npm run dev
 |------|------|
 | `.download` / `.dl` | 回复媒体消息、Telegram 消息链接或媒体直链，下载资源到 `DOWNLOAD_DIR`（默认 `downloads/`） |
 
-下载目标可在 Web 控制台的「系统设置」中切换为本地目录或 WebDAV。选择 WebDAV 后，文件会先下载到本地临时目录，再上传到远端目录，可配置上传后是否保留本地文件。
+在 Web 控制台的「系统设置」中可以选择本地目录、WebDAV 或 S3。远端存储会先将文件下载到本地，再上传到目标目录。上传成功后可选择是否保留本地文件。
+
+「最大并发任务数」默认是 3，可设为 1 到 32。命令、表情、直链和 Web 重试共用这一上限。每个文件从开始下载到保存完成占用一个名额，排队时间不计入耗时。保存设置后立即生效。调低上限时，正在运行的任务会继续执行，等有空位后再启动新任务。
+
+「媒体资源」中的运行数是下载中和上传中的任务数之和。两个阶段分别统计速度，连续 10 秒没有进度更新时显示为零。已完成大小是当前已完成记录的文件大小总和。重试复用原记录，不会重复累计。服务重启后，中断的任务会标为失败，可手动重试。
 
 可在 `.env` 调整下载参数：
 
 ```env
 DOWNLOAD_DIR=downloads
+DOWNLOAD_MAX_CONCURRENT=3
 DOWNLOAD_THREADS=16
 DOWNLOAD_PART_SIZE_KB=512
+DOWNLOAD_MAX_SIZE_MB=2048
 ```
+
+`DOWNLOAD_MAX_CONCURRENT` 提供文件并发数的初始值，Web 设置保存后优先使用已保存的值。`DOWNLOAD_THREADS` 和 S3 的「单文件上传并发数」分别控制单个文件的 Telegram 下载分片和 S3 上传分片。`DOWNLOAD_MAX_SIZE_MB` 限制单个 HTTP 直链文件的大小，设为 0 可关闭大小限制。
 
 下载速度受 Telegram DC、代理、CPU 加解密和 MTProto 连接吞吐影响。项目依赖 `cryptg` 加速 Telethon 加解密；如线程数过高触发不稳定或限速，可将 `DOWNLOAD_THREADS` 调回 `8` 或 `4`。
 

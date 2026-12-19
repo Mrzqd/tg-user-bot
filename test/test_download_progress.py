@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import asyncio
 import time
 import unittest
+from unittest.mock import patch
 
 try:
     from bot.handlers import commands
@@ -16,6 +18,29 @@ class FakeFloodWait(Exception):
 
 
 class DownloadProgressTest(unittest.IsolatedAsyncioTestCase):
+    async def test_upload_reset_survives_slow_download_progress_write(self):
+        progress = commands.DownloadProgress(None, "test", 100)
+        progress.bind_record(9, attempt=2)
+        started, release = asyncio.Event(), asyncio.Event()
+        snapshots = []
+
+        async def delayed_write(download_id, current, total, speed, stage, attempt):
+            started.set()
+            await release.wait()
+            snapshots.append((download_id, current, total, stage, attempt))
+
+        with patch.object(progress, "_write_progress", delayed_write):
+            progress.telethon_callback(10, 100)
+            await asyncio.wait_for(started.wait(), timeout=2)
+            progress.telethon_callback(90, 100)
+            await progress.reset("保存", 100, stage="uploading")
+            release.set()
+            await progress.close()
+            progress.thread_callback(99)
+            await asyncio.sleep(0)
+        self.assertEqual(snapshots, [(9, 10, 100, "downloading", 2), (9, 0, 100, "uploading", 2)])
+        self.assertEqual(progress.current, 0)
+
     def test_flood_wait_seconds_parses_error_message(self):
         error = Exception("A wait of 245 seconds is required (caused by EditMessageRequest)")
 

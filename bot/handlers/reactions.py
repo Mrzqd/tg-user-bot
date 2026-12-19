@@ -249,11 +249,16 @@ async def _notify_download_failed(chat_id: int, error: Exception | str, message=
 async def _process_reacted_media(chat, msg, msg_id: int, config, reason: str) -> None:
     source_chat = str(getattr(msg, "chat_id", None) or getattr(chat, "id", ""))
     key = _message_reaction_key(source_chat, msg_id)
+    keys = {key}
+    grouped_id = getattr(msg, "grouped_id", None)
+    if grouped_id:
+        # 同一相册内任意一条消息的表情都会触发整组下载。
+        keys.add((f"album:{source_chat}", grouped_id))
 
-    if key in _processed_reactions or key in _inflight_reactions:
+    if key in _processed_reactions or not keys.isdisjoint(_inflight_reactions):
         logger.debug("[ReactionDownload] duplicate media skipped msg={} reason={}", msg_id, reason)
         return
-    _inflight_reactions.add(key)
+    _inflight_reactions.update(keys)
 
     try:
         if not _is_downloadable_media_message(msg):
@@ -290,16 +295,16 @@ async def _process_reacted_media(chat, msg, msg_id: int, config, reason: str) ->
             return
 
         chat_title = getattr(chat, "title", None) or getattr(chat, "username", None) or source_chat
-        await _notify_download_success(config.reaction_notify_chat_id, targets, progress_message)
         _processed_reactions[key] = time.monotonic()
         for item in group_messages:
             item_chat = str(getattr(item, "chat_id", None) or source_chat)
             item_id = int(getattr(item, "id", 0) or 0)
             if item_id:
                 _processed_reactions[_message_reaction_key(item_chat, item_id)] = time.monotonic()
+        await _notify_download_success(config.reaction_notify_chat_id, targets, progress_message)
         logger.info("[ReactionDownload] msg={} chat={} reason={} count={}", msg_id, chat_title, reason, len(targets))
     finally:
-        _inflight_reactions.discard(key)
+        _inflight_reactions.difference_update(keys)
 
 
 def register_reaction_handlers() -> None:

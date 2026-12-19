@@ -14,6 +14,7 @@ router = APIRouter(prefix="/settings", tags=["Settings"], dependencies=[Depends(
 def _download_settings_out(settings: DownloadSettings) -> DownloadSettingsOut:
     return DownloadSettingsOut(
         target_type=settings.target_type,
+        max_concurrent=settings.max_concurrent,
         local_path=settings.local_path,
         keep_local=settings.keep_local,
         webdav_url=settings.webdav_url,
@@ -65,6 +66,7 @@ async def update_download_config(body: DownloadSettingsIn):
         raise HTTPException(status_code=400, detail="S3 地址风格必须是 auto、path 或 virtual")
     new_settings = DownloadSettings(
         target_type=target_type,
+        max_concurrent=body.max_concurrent if body.max_concurrent is not None else current.max_concurrent,
         local_path=body.local_path.strip(),
         keep_local=body.keep_local,
         webdav_url=body.webdav_url.strip(),

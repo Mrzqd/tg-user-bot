@@ -92,5 +92,9 @@ export const api = {
     return request(`/downloads${qs ? '?' + qs : ''}`)
   },
   getDownloadStats: () => request('/downloads/stats'),
-  retryDownload: (id) => request(`/downloads/${id}/retry`, { method: 'POST' }),
+  getDownloadOverview: (params) => request(`/downloads/overview?${new URLSearchParams(params)}`),
+  retryDownload: (id, retryCount) => {
+    const query = retryCount == null ? '' : `?retry_count=${retryCount}`
+    return request(`/downloads/${id}/retry${query}`, { method: 'POST' })
+  },
 }

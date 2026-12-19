@@ -3,7 +3,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Optional
 
-from pydantic import field_validator
+from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -53,6 +53,7 @@ class Settings(BaseSettings):
 
     # Media downloads
     download_dir: str = str(BASE_DIR / "downloads")
+    download_max_concurrent: int = Field(3, ge=1, le=32)
     download_threads: int = 16
     download_part_size_kb: int = 512
     # URL 直链下载大小上限（MB，0 = 不限制），防止恶意大文件写满磁盘
